@@ -921,7 +921,7 @@ impl TryFrom<&Path> for Config {
         match OpenOptions::new().read(true).truncate(false).open(p) {
             Err(e) => Err(Box::from(format!("failed to open configuration file: {:?}", e))),
             Ok(config_file) => {
-                let config = serde_json::from_reader::<_, Config>(BufReader::new(config_file)).unwrap();
+                let mut config = serde_json::from_reader::<_, Config>(BufReader::new(config_file)).unwrap();
                 if config.export_file_path.is_none() && !config.use_stdin {
                     return Err(Box::from(format!("incompatible config options: must specify a path to an export file OR set `use_stdin: true`")))
                 }
@@ -929,12 +929,17 @@ impl TryFrom<&Path> for Config {
                     return Err(Box::from(format!("incompatible config options: if an export file path is given, `use_stdin` cannot be `true`")))
                 }
                 if config.unsafe_permit_all_axioms {
-                    if config.unpermitted_axiom_hard_error {
-                        return Err(Box::from(format!("incompatible config options: unsafe_permit_all_axioms && unpermitted_axioms_hard_error")))
-                    }
                     if config.permitted_axioms.is_some() {
                         return Err(Box::from(format!("incompatible config options: unsafe_permit_all_axioms && nonempty permitted_axioms list")))
                     }
+                    // Issue #20 (wildcard axiom dependencies): a single
+                    // `unsafe_permit_all_axioms: true` is enough to accept every
+                    // axiom in the export. The `unpermitted_axiom_hard_error`
+                    // setting is moot once all axioms are permitted (no axiom is
+                    // ever "unpermitted"), so coerce it off rather than forcing
+                    // the caller to also flip it — otherwise the two settings
+                    // conflict and the run errors out.
+                    config.unpermitted_axiom_hard_error = false;
                 }
                 Ok(config)
             }
