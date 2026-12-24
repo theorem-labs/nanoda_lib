@@ -848,17 +848,16 @@ pub(crate) struct TcCache<'t> {
     pub(crate) whnf_cache: UniqueHashMap<ExprPtr<'t>, ExprPtr<'t>>,
     pub(crate) whnf_no_unfolding_cache: UniqueHashMap<ExprPtr<'t>, ExprPtr<'t>>,
     pub(crate) eq_cache: FxHashSet<SortedPair<'t>>,
-    /// A cache of congruence failures during the lazy delta step procedure.
+    /// A cache of congruence failures during the lazy delta step procedure, Lean's `m_failure`
+    /// (`failed_before` and `cache_failure` in type_checker.cpp).
     pub(crate) congr_fail_cache: FxHashSet<SortedPair<'t>>,
-    /// per-declaration memo of `def_eq` calls that returned `false` (keyed by the ordered pair and the eager-mode flag).
-    pub(crate) defeq_fail_cache: FxHashSet<(ExprPtr<'t>, ExprPtr<'t>, bool)>,
     /// Strong reduction is not used during type-checking, this is more of a library/inspection feature.
     pub(crate) strong_cache: UniqueHashMap<(ExprPtr<'t>, bool, bool), ExprPtr<'t>>,
     /// Values of the free variables standing for `let`-bound variables while the body of the `let`
     /// is being checked; `whnf` unfolds them lazily, as the reference kernel's local context does.
     pub(crate) let_vals: FxHashMap<ExprPtr<'t>, ExprPtr<'t>>,
     /// The closure of `def_eq` successes once this checker switched to it (crate::equiv), the pairs of `eq_cache`
-    /// while it may still switch, and its `def_eq` calls.
+    /// while it may still switch, and its entries into `decide_def_eq`.
     pub(crate) equiv: Option<crate::equiv::Equiv<'t>>,
     pub(crate) may_switch: bool,
     pub(crate) success_pairs: Vec<(ExprPtr<'t>, ExprPtr<'t>)>,
@@ -874,7 +873,6 @@ impl<'t> TcCache<'t> {
             whnf_no_unfolding_cache: new_unique_hash_map(),
             eq_cache: new_fx_hash_set(),
             congr_fail_cache: new_fx_hash_set(),
-            defeq_fail_cache: new_fx_hash_set(),
             strong_cache: new_unique_hash_map(),
             let_vals: new_fx_hash_map(),
             equiv: None,
@@ -891,7 +889,6 @@ impl<'t> TcCache<'t> {
         self.whnf_no_unfolding_cache.clear();
         self.eq_cache.clear();
         self.congr_fail_cache.clear();
-        self.defeq_fail_cache.clear();
         self.strong_cache.clear();
         self.let_vals.clear();
         self.equiv = None;

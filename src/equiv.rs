@@ -1,8 +1,8 @@
 //! The union-find closure of successful `def_eq` queries that theorem-labs/lean4 v4.36-machcsl-r24 uses while checking
 //! a definition, theorem or opaque constant (`equiv_manager` and `type_checker::switch_to_closure` of its
 //! type_checker.cpp): a checker starts on the pair cache and moves to the closure once the pair cache holds at least
-//! `SWITCH_MIN_PAIRS` pairs and `SWITCH_CORE_PER_PAIR` x pairs >= its `def_eq` calls. It merges only pairs that `def_eq`
-//! found equal, and the checker of an inductive type never switches, as in that fork.
+//! `SWITCH_MIN_PAIRS` pairs and `SWITCH_CORE_PER_PAIR` x pairs >= its entries into `decide_def_eq` (`is_def_eq_core`).
+//! It merges only pairs that `def_eq` found equal, and the checker of an inductive type never switches, as in that fork.
 use crate::expr::Expr;
 use crate::util::{new_fx_hash_map, ExprPtr, FxHashMap, SortedPair, TcCtx};
 

@@ -352,7 +352,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 if name == self.ctx.export_file.name_cache.string_of_list? {
                     // levels should be empty
                     let lhs = self.str_lit_to_ctor_reducing(ptr)?;
-                    return Some(self.def_eq(lhs, y))
+                    return Some(self.decide_def_eq(lhs, y))
                 }
             }
         }
@@ -378,7 +378,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return None
         }
         let y_type = self.infer(y, InferOnly);
-        Some(self.def_eq(x_ty, y_type))
+        Some(self.decide_def_eq(x_ty, y_type))
     }
 
     fn do_nat_bin(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>, op: NatBinOp) -> Option<ExprPtr<'t>> {
@@ -901,7 +901,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return Some(x == y)
         }
         if let (Some(x_pred), Some(y_pred)) = (self.ctx.pred_of_nat_succ(x), self.ctx.pred_of_nat_succ(y)) {
-            Some(self.def_eq(x_pred, y_pred))
+            Some(self.decide_def_eq(x_pred, y_pred))
         } else {
             None
         }
@@ -915,35 +915,49 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    /// Lean's `is_def_eq_binding` (src/kernel/type_checker.cpp): compares the binder types that are
+    /// not alpha-equivalent, and opens each binder that a body uses with a new free variable, of the
+    /// right-hand binder's name, style and type. A variable reused at each depth would make a
+    /// comparison repeated under binders the same query, answered from the caches, where Lean's
+    /// kernel decides it again and its closure switch rule counts it.
     #[allow(unused_parens)]
     fn def_eq_binder_aux(&mut self, mut x: ExprPtr<'t>, mut y: ExprPtr<'t>) -> Option<bool> {
         let mut locals = Vec::new();
         while let (
-            Pi { binder_name, binder_style, binder_type: t1, body: body1, .. },
-            Pi { binder_type: t2, body: body2, .. },
+            Pi { binder_type: t1, body: body1, .. },
+            Pi { binder_name, binder_style, binder_type: t2, body: body2, .. },
         )
         | (
-            Lambda { binder_name, binder_style, binder_type: t1, body: body1, .. },
-            Lambda { binder_type: t2, body: body2, .. },
+            Lambda { binder_type: t1, body: body1, .. },
+            Lambda { binder_name, binder_style, binder_type: t2, body: body2, .. },
         ) = self.ctx.read_expr_pair(x, y)
         {
-            let t1 = self.ctx.inst(t1, locals.as_slice());
-            let t2 = self.ctx.inst(t2, locals.as_slice());
-            if self.def_eq(t1, t2) {
-                locals.push(self.ctx.mk_dbj_level(binder_name, binder_style, t1));
-                x = body1;
-                y = body2;
-            } else {
-                self.ctx.dbj_level_counter -= u16::try_from(locals.len()).unwrap();
-                return Some(false)
+            let mut t2_inst = None;
+            if !self.ctx.alpha_eq(t1, t2) {
+                let t1 = self.ctx.inst(t1, locals.as_slice());
+                let t2 = self.ctx.inst(t2, locals.as_slice());
+                if !self.def_eq(t1, t2) {
+                    return Some(false)
+                }
+                t2_inst = Some(t2);
             }
+            let local = if self.ctx.num_loose_bvars(body1) > 0 || self.ctx.num_loose_bvars(body2) > 0 {
+                let t2 = match t2_inst {
+                    Some(t2) => t2,
+                    None => self.ctx.inst(t2, locals.as_slice()),
+                };
+                self.ctx.mk_unique(binder_name, binder_style, t2)
+            } else {
+                // No body refers to this binder, so this placeholder is never substituted.
+                self.ctx.mk_sort(self.ctx.zero())
+            };
+            locals.push(local);
+            x = body1;
+            y = body2;
         }
-
         let x = self.ctx.inst(x, locals.as_slice());
         let y = self.ctx.inst(y, locals.as_slice());
-        let r = self.def_eq(x, y);
-        self.ctx.dbj_level_counter -= u16::try_from(locals.len()).unwrap();
-        Some(r)
+        Some(self.def_eq(x, y))
     }
 
     /// `x.i =?= y.i` by their structures, as the reference kernel's
@@ -959,8 +973,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         match self.lazy_delta_step(x, y) {
             FoundEqResult(r) => r,
             Exhausted(x, y) => match (self.reduce_proj_core(ty_name, idx, x), self.reduce_proj_core(ty_name, idx, y)) {
-                (Some(x_i), Some(y_i)) => self.def_eq(x_i, y_i),
-                _ => self.def_eq(x, y),
+                (Some(x_i), Some(y_i)) => self.decide_def_eq(x_i, y_i),
+                _ => self.decide_def_eq(x, y),
             },
         }
     }
@@ -1006,27 +1020,28 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
 
-    /// Records every success (`cache_success`), as `is_def_eq` does with `cache_success` in Lean's
-    /// type_checker.cpp: a pair accepted by a quick check, which compares binders, can cost as much
-    /// to accept again as one accepted after reduction.
+    /// Lean's `is_def_eq` (src/kernel/type_checker.cpp): `decide_def_eq`, then each success is
+    /// recorded (`cache_success`), identical terms included, as `is_def_eq` records it. A pair
+    /// accepted by a quick check, which compares binders, can cost as much to accept again as one
+    /// accepted after reduction, and each recorded pair counts toward the closure's switch rule.
     pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        self.tc_cache.core_steps += 1;
         let r = self.decide_def_eq(x, y);
-        // An entry for identical pointers would never be read: `def_eq_quick_check` accepts them
-        // before it looks for a recorded success.
-        if r && x != y {
+        if r {
             self.cache_success(x, y);
         }
         r
     }
 
+    /// Lean's `is_def_eq_core`, whose entries the closure's switch rule counts (`m_core_steps`).
+    /// Lean's kernel calls it directly, recording no pair, from `is_def_eq_offset`, the numeral
+    /// reductions of `lazy_delta_reduction`, `lazy_delta_proj_reduction`, its own second `whnf_core`,
+    /// `try_string_lit_expansion_core` and `is_def_eq_unit_like`; their counterparts here call this.
+    /// It remembers no failed query, as Lean's kernel remembers failures only of the argument
+    /// comparison in lazy delta reduction (`failed_before`, here `failure_cache_contains`).
     fn decide_def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        self.tc_cache.core_steps += 1;
         if let Some(easy) = self.def_eq_quick_check(x, y) {
             return easy
-        }
-        let defeq_fail_cache_key = (x, y, self.ctx.eager_mode);
-        if self.tc_cache.defeq_fail_cache.contains(&defeq_fail_cache_key) {
-            return false
         }
         let x_n = self.whnf_no_unfolding_cheap_proj(x);
         let y_n = self.whnf_no_unfolding_cheap_proj(y);
@@ -1042,7 +1057,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return easy
         }
 
-        let result = if let Some(short) = self.proof_irrel_eq(x_n, y_n) {
+        if let Some(short) = self.proof_irrel_eq(x_n, y_n) {
             short
         } else {
             match self.lazy_delta_step(x_n, y_n) {
@@ -1054,7 +1069,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         let (xn0, yn0) = (x_n, y_n);
                         let (x_n, y_n) = (self.whnf_no_unfolding(xn0), self.whnf_no_unfolding(yn0));
                         if x_n != xn0 || y_n != yn0 {
-                            self.def_eq(x_n, y_n)
+                            self.decide_def_eq(x_n, y_n)
                         } else {
                             self.def_eq_app(x_n, y_n)
                                 || self.try_eta_expansion(x_n, y_n)
@@ -1065,11 +1080,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     }
                 }
             }
-        };
-        if !result {
-            self.tc_cache.defeq_fail_cache.insert(defeq_fail_cache_key);
         }
-        result
     }
 
     fn mk_nullary_ctor(&mut self, e: ExprPtr<'t>, num_params: usize) -> Option<ExprPtr<'t>> {
@@ -1352,9 +1363,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         if (!self.ctx.has_fvars(x) && !self.ctx.has_fvars(y)) || self.ctx.eager_mode {
             if let Some(xprime) = self.try_reduce_nat(x) {
-                return Some(DeltaResult::FoundEqResult(self.def_eq(xprime, y)))
+                return Some(DeltaResult::FoundEqResult(self.decide_def_eq(xprime, y)))
             } else if let Some(yprime) = self.try_reduce_nat(y) {
-                return Some(DeltaResult::FoundEqResult(self.def_eq(x, yprime)))
+                return Some(DeltaResult::FoundEqResult(self.decide_def_eq(x, yprime)))
             }
         }
         None
