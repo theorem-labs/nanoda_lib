@@ -6,12 +6,40 @@ use crate::util::{
     nat_xor, nat_shr, nat_shl, ExportFile, ExprPtr, LevelPtr, 
     LevelsPtr, NamePtr, TcCache, TcCtx, StringPtr, SortedPair
 };
-use std::error::Error;
 use num_traits::pow::Pow;
 
 use DeltaResult::*;
 use Expr::*;
 use InferFlag::*;
+
+std::thread_local! {
+    static REPORT_REJECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct DeclarationRejected;
+
+pub(crate) fn reject_declaration(message: std::fmt::Arguments<'_>) -> ! {
+    if REPORT_REJECTIONS.get() {
+        // This is an invalid term, not a checker panic. Leave actual panics to the ordinary hook.
+        std::panic::resume_unwind(Box::new(DeclarationRejected));
+    }
+    panic!("{message}");
+}
+
+macro_rules! reject {
+    ($($arg:tt)*) => { $crate::tc::reject_declaration(format_args!($($arg)*)) };
+}
+
+macro_rules! require {
+    ($predicate:expr) => {
+        if !$predicate { $crate::tc::reject!("assertion failed: {}", stringify!($predicate)); }
+    };
+    ($predicate:expr, $($arg:tt)*) => {
+        if !$predicate { $crate::tc::reject!($($arg)*); }
+    };
+}
+
+pub(crate) use {reject, require};
 
 /// Communicates the result of lazy delta reduction during definitional equality
 /// checking; if we can no longer unfold any definitions, and we weren't already
@@ -82,7 +110,7 @@ impl<'p> ExportFile<'p> {
     pub fn check_declar(&self, d: &Declar<'p>) {
         use Declar::*;
         match d {
-            Axiom { .. } => self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d).unwrap()),
+            Axiom { .. } => self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d)),
             Inductive(..) => self.check_inductive_declar(d),
             Quot { .. } => self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
             Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } =>
@@ -90,19 +118,19 @@ impl<'p> ExportFile<'p> {
                     // As theorem-labs/lean4 v4.36-machcsl-r24's environment.cpp, which lets only the checker of a
                     // definition, theorem or opaque constant switch to the closure (crate::equiv).
                     tc.tc_cache.may_switch = true;
-                    tc.check_declar_info(d).unwrap();
+                    tc.check_declar_info(d);
                     let inferred_type = tc.infer(*val, crate::tc::InferFlag::Check);
                     tc.assert_def_eq(inferred_type, d.info().ty);
                 }),
             Constructor(ctor_data) => {
-                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d).unwrap());
+                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d));
                 assert!(self.declars.get(&ctor_data.inductive_name).is_some());
             }
             Recursor(recursor_data) => {
-                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d).unwrap());
+                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d));
                 match recursor_data.all_inductives.get(0) {
                     None => self.with_ctx(|ctx| {
-                        panic!("Recursors must be derived from an associated inductive type, but recursor {:?} had none", ctx.debug_print(recursor_data.info.name))
+                        reject!("Recursors must be derived from an associated inductive type, but recursor {:?} had none", ctx.debug_print(recursor_data.info.name))
                     }),
                     Some(ind_name) => match self.declars.get(ind_name) {
                         None => self.with_ctx(|ctx| {
@@ -110,7 +138,7 @@ impl<'p> ExportFile<'p> {
                         }),
                         Some(Inductive {..}) => (),
                         Some(_) => self.with_ctx(|ctx| {
-                            panic!("Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type", ctx.debug_print(*ind_name))
+                            reject!("Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type", ctx.debug_print(*ind_name))
                         }),
                     }
                 }
@@ -151,6 +179,21 @@ impl<'p> ExportFile<'p> {
     /// Check all declarations using workers with the configured stack size.
     /// Values of `num_threads` <= 1 run serially in one worker.
     pub fn check_all_declars(&self) {
+        self.check_worker_declarations(false);
+    }
+
+    /// Check all declarations and return the names of those rejected by the type checker.
+    /// A panic or a failure to finish checking never returns a partial report.
+    pub fn rejected_declarations(&self) -> Vec<String> {
+        let names = self.check_worker_declarations(true);
+        let mut names = self.with_ctx(|ctx| {
+            names.into_iter().map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>()
+        });
+        names.sort_unstable();
+        names
+    }
+
+    fn check_worker_declarations(&self, report_rejections: bool) -> Vec<NamePtr<'p>> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let num_threads = self.config.num_threads.max(1);
         assert!(self.config.stack_size_bytes > 0, "stack_size_bytes must be greater than zero");
@@ -163,30 +206,49 @@ impl<'p> ExportFile<'p> {
                         .name(format!("thread_{}", i))
                         .stack_size(self.config.stack_size_bytes)
                         .spawn_scoped(sco, || {
+                            REPORT_REJECTIONS.set(report_rejections);
+                            let mut rejected = Vec::new();
+                            let mut check = |declar: &Declar<'p>| {
+                                if !report_rejections {
+                                    self.check_declar(declar);
+                                    return;
+                                }
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_declar(declar))) {
+                                    Ok(()) => (),
+                                    Err(payload) if payload.is::<DeclarationRejected>() => {
+                                        rejected.push(declar.info().name);
+                                    }
+                                    Err(payload) => std::panic::resume_unwind(payload),
+                                }
+                            };
                             if num_threads == 1 {
-                                self.check_all_declars_serial();
+                                self.declars.values().for_each(check);
                             } else {
                                 loop {
                                     let idx = task_num.fetch_add(1, Relaxed);
                                     if let Some((_, declar)) = self.declars.get_index(idx) {
-                                        self.check_declar(declar);
+                                        check(declar);
                                     } else {
                                         break
                                     }
                                 }
                             }
+                            rejected
                         })
                         .unwrap_or_else(|e| {
                             panic!("failed to spawn checking thread {} with stack_size_bytes={}: {}", i, self.config.stack_size_bytes, e)
                         }),
                 )
             }
+            let mut rejected = Vec::new();
             for t in handles {
-                if let Err(payload) = t.join() {
-                    std::panic::resume_unwind(payload);
+                match t.join() {
+                    Ok(names) => rejected.extend(names),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
-        });
+            rejected
+        })
     }
 }
 
@@ -200,16 +262,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// must not contain duplicate universe parameters, mut not have free variables,
     /// and must have an ascribed type that is actually a type (`infer declaration.type` must
     /// be a sort).
-    pub(crate) fn check_declar_info(&mut self, d: &Declar<'t>) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn check_declar_info(&mut self, d: &Declar<'t>) {
         use crate::util::FxHashSet;
         let info = d.info();
-        assert!(self.ctx.no_dupes_all_params(info.uparams));
+        require!(self.ctx.no_dupes_all_params(info.uparams));
         {
           let used_levels = self.ctx.collect_uparams(info.ty);
           let declar_uparams = self.ctx.read_levels(info.uparams).iter().copied().collect::<FxHashSet<_>>();
-          assert!(used_levels.is_subset(&declar_uparams));
+          require!(used_levels.is_subset(&declar_uparams));
         }
-        assert!(!self.ctx.has_fvars(info.ty));
+        require!(!self.ctx.has_fvars(info.ty));
         let inferred_type = self.infer(info.ty, Check);
         let sort = self.ensure_sort(inferred_type);
 
@@ -217,13 +279,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // that they're propositions.
         if let Declar::Theorem {..} = d {
             if !self.ctx.is_zero(sort) {
-                return Err(Box::<dyn Error>::from(format!("Theorem type for {:?} must be `Prop` (sort 0); found type {:?}",
-                    self.ctx.debug_print(info.name),
-                    self.ctx.debug_print(sort)
-                )))
+                reject!("Theorem type for {:?} must be `Prop` (sort 0); found type {:?}",
+                    self.ctx.debug_print(info.name), self.ctx.debug_print(sort));
             }
         } 
-        Ok(())
     }
 
     /// Infer a `Const` by retrieving its type from the environment, then substituting
@@ -296,7 +355,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let whnfd = self.whnf(e);
         match self.ctx.read_expr(whnfd) {
             Sort { level, .. } => level,
-            _ => panic!("ensur_sort could not produce a sort"),
+            _ => reject!("ensure_sort could not produce a sort"),
         }
     }
 
@@ -307,7 +366,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let whnfd = self.whnf(e);
         match self.ctx.read_expr(whnfd) {
             Pi { .. } => whnfd,
-            _ => panic!("ensure_pi could not produce a pi"),
+            _ => reject!("ensure_pi could not produce a pi"),
         }
     }
 
@@ -315,7 +374,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let whnfd = self.infer_then_whnf(e, flag);
         match self.ctx.read_expr(whnfd) {
             Sort { level, .. } => level,
-            _ => panic!("infer_sort_of could not infer a sort"),
+            _ => reject!("infer_sort_of could not infer a sort"),
         }
     }
 
@@ -501,7 +560,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let InductiveData { info: inductive_info, all_ctor_names, num_params, .. } =
             self.env.get_structure(&struct_ty_name, true).unwrap();
         if inductive_info.name != ty_name {
-            panic!("Invalid projection: {:?} != {:?}", self.ctx.debug_print(inductive_info.name), self.ctx.debug_print(ty_name));
+            reject!("Invalid projection: {:?} != {:?}", self.ctx.debug_print(inductive_info.name), self.ctx.debug_print(ty_name));
         }
         let ConstructorData { info: ctor_info, .. } = self.env.get_constructor(&all_ctor_names[0]).unwrap();
         let mut ctor_ty = self.ctx.subst_declar_info_levels(*ctor_info, struct_ty_levels);
@@ -520,7 +579,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 Pi { binder_type, body, .. } => {
                     if self.ctx.num_loose_bvars(body) != 0 {
                       if structure_ty_may_be_prop && !self.is_prop(binder_type).0 {
-                          panic!("infer_proj prop")
+                          reject!("infer_proj prop")
                       }
                       let arg = self.ctx.mk_proj(inductive_info.name, i, structure);
                       ctor_ty = self.ctx.inst(body, &[arg]);
@@ -528,18 +587,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                       ctor_ty = body;
                     }
                 }
-                _ => panic!("Ran out of constructor telescope"),
+                _ => reject!("Ran out of constructor telescope"),
             }
         }
         let reduced = self.whnf(ctor_ty);
         match self.ctx.read_expr(reduced) {
             Pi { binder_type, .. } => {
                 if structure_ty_may_be_prop && !self.is_prop(binder_type).0 {
-                    panic!("infer_proj prop")
+                    reject!("infer_proj prop")
                 }
                 binder_type
             }
-            _ => panic!("Ran out of constructor telescope getting field"),
+            _ => reject!("Ran out of constructor telescope getting field"),
         }
     }
 
@@ -554,7 +613,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let r = match self.ctx.read_expr(e) {
             Local { binder_type, .. } => binder_type,
-            Var { .. } => panic!("no loose bvars allowed in infer"),
+            Var { .. } => reject!("no loose bvars allowed in infer"),
             Sort { level, .. } => self.infer_sort(level, flag),
             App { .. } => self.infer_app(e, flag),
             Pi { .. } => self.infer_pi(e, flag),
@@ -584,7 +643,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     fn infer_sort(&mut self, l: LevelPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         if let (Check, Some(declar_info)) = (flag, self.declar_info) {
-            assert!(self.ctx.all_uparams_defined(l, declar_info.uparams))
+            require!(self.ctx.all_uparams_defined(l, declar_info.uparams))
         }
         let out = self.ctx.succ(l);
         self.ctx.mk_sort(out)
@@ -1018,7 +1077,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             && x_args.into_iter().zip(y_args).all(|(a, b)| self.def_eq(a, b))
     }
 
-    pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
+    pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { require!(self.def_eq(u, v)) }
 
     /// Lean's `is_def_eq` (src/kernel/type_checker.cpp): `decide_def_eq`, then each success is
     /// recorded (`cache_success`), identical terms included, as `is_def_eq` records it. A pair

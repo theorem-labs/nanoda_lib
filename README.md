@@ -8,9 +8,11 @@ This is an external type checker for the [Lean 4](https://lean-lang.org/) progra
 
 Either run the binary directly through cargo `cargo run --release -- <path_to_config>`, or build the binary using `cargo build --release`, then run the built binary, passing a path to a [configuration](#configuration-file). Building with cargo should just work on all modern platforms without requiring additional build steps.
 
-The binary takes a single argument, which is a path to a json configuration file describing the resource locations and desired options needed to run the type checker. Export files can be streamed via stdin rather than by file path by setting the configuration option `use_stdin: true`, at which point the executable will expect to receive the contents of the export file via stdin.
+The binary takes the path to a JSON configuration file that describes the inputs and options. Set `use_stdin: true` to stream the export on standard input.
 
 Export files can be created with [lean4export](https://github.com/leanprover/lean4export).
+
+`nanoda_bin CONFIG --report-rejections` checks all declarations and writes one JSON object on standard output, such as `{"failed":["Example.bad"]}`. The names use the export's dotted spelling, without identifier escaping. An empty array gives exit status 0. A nonempty array gives status 1. An error that prevents a complete check gives a different nonzero status and no report. This mode does not run the pretty printer.
 
 ## Using the library
 

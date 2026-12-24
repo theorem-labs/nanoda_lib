@@ -68,7 +68,7 @@ impl<'t, 'p: 't> ExportFile<'p> {
         self.with_ctx(|ctx| {
             // The **unmodified** types and constructors for all of the types in this mutual block.
             let unmodified_tys_ctors = ctx.with_tc(env_limit, |tc| {
-                tc.check_declar_info(d).unwrap();
+                tc.check_declar_info(d);
                 tc.collect_unmodified_mutuals(ind)
             });
 
@@ -780,7 +780,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 _any if !self.has_ind_occ(ctor_type_cursor, st.ind_consts.as_ref()) => return,
                 Pi { binder_name, binder_style, binder_type, body, .. } => {
                     if self.has_ind_occ(binder_type, st.ind_consts.as_ref()) {
-                        panic!("non-positive occurrence");
+                        crate::tc::reject!("non-positive occurrence");
                     }
                     let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
                     ctor_type_cursor = self.ctx.inst(body, &[local]);
@@ -788,7 +788,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 _ => {
                     // We only need to know that it's a valid ind-app for SOMETHING in the block, since
                     // this is only a binder in the constructor, not the end of the telescope.
-                    assert!(self.which_valid_ind_app(st, ctor_type_cursor).is_some());
+                    crate::tc::require!(self.which_valid_ind_app(st, ctor_type_cursor).is_some());
                     return;
                 }
             }
@@ -920,7 +920,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             // or the constructor argument's type has to be <= the inductive's
             // type.
             if !(st.is_zero.unwrap() || self.ctx.leq(s, st.block_codom.unwrap())) {
-                panic!("Constructor argument was too large for the corresponding inductive type")
+                crate::tc::reject!("Constructor argument was too large for the corresponding inductive type");
             }
 
             // Assert that there are no non-positive occurrences in the constructor.
@@ -930,7 +930,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         // The end of the constructor has to be of the form `parentIndConst params* indices*`
         // as in `List A` or `Nat.le x y`
-        assert!(self.is_valid_ind_app(st, parent_ind_name, ctor_type_cursor))
+        crate::tc::require!(self.is_valid_ind_app(st, parent_ind_name, ctor_type_cursor))
     }
 
     // Test large elimination for an inductive that we know is...

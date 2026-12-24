@@ -161,7 +161,7 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
     // ensure the imported type is well formed before comparing it with ours.
     {
         let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
-        tc.check_declar_info(declar).unwrap();
+        tc.check_declar_info(declar);
     }
     if declar.info().name == quot_name {
         check_eq(ctx, declar);

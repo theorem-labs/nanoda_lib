@@ -38,7 +38,7 @@ fn check_theorem(config: &str) -> (bool, bool) {
                     export.with_tc_and_declar(*d.info(), |tc| {
                         tc.tc_cache.may_switch = true;
                         let refused = catch_unwind(AssertUnwindSafe(|| {
-                            tc.check_declar_info(d).unwrap();
+                            tc.check_declar_info(d);
                             let inferred = tc.infer(*val, crate::tc::InferFlag::Check);
                             tc.assert_def_eq(inferred, d.info().ty);
                         }))

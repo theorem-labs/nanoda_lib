@@ -1,21 +1,49 @@
 use nanoda_lib::util::Config;
 use std::error::Error;
 use std::path::Path;
+use std::process::ExitCode;
 
-fn main() -> Result<(), MainError> {
-    let mut args = std::env::args();
-    let _ = args.next();
-    let out = match args.next().as_ref() {
-        None => Err(Box::from("This program expects a path to a configuration file.".to_string())),
-        Some(p) if p == "-h" || p == "--help" => return Ok(println!("{}", HELP_LONG)),
-        Some(p) => use_config(&Path::new(p)),
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let path = args.next();
+    let report = args.next().as_deref() == Some("--report-rejections");
+    let out = match path.as_deref() {
+        None => Err(Box::from("This program expects a path to a configuration file.")),
+        Some("-h" | "--help") => {
+            println!("{HELP_LONG}");
+            return ExitCode::SUCCESS;
+        }
+        Some(p) if report => return match report_rejections(Path::new(p)) {
+            Ok(false) => ExitCode::SUCCESS,
+            Ok(true) => ExitCode::from(1),
+            Err(e) => {
+                eprintln!("Error: {e}\n\n{HELP_SHORT}");
+                ExitCode::from(2)
+            }
+        },
+        Some(p) => use_config(Path::new(p)),
+    };
+    match out {
+        Ok(msg) => {
+            if let Some(msg) = msg {
+                println!("{msg}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Error: {e}\n\n{HELP_SHORT}");
+            ExitCode::FAILURE
+        }
     }
-    .map_err(|e| MainError(e))?;
+}
 
-    if let Some(msg) = out {
-        println!("{}", msg);
-    }
-    Ok(())
+fn report_rejections(config_path: &Path) -> Result<bool, Box<dyn Error>> {
+    let config = Config::try_from(config_path)?;
+    let (export, _) = config.to_export_file()?;
+    let failed = export.rejected_declarations();
+    let rejected = !failed.is_empty();
+    println!("{}", serde_json::json!({ "failed": failed }));
+    Ok(rejected)
 }
 
 // Returns an optional success message.
@@ -51,11 +79,6 @@ fn use_config(config_path: &Path) -> Result<Option<String>, Box<dyn Error>> {
     }
 }
 
-struct MainError(Box<dyn Error>);
-
-impl std::fmt::Debug for MainError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}\n\n{}", self.0, HELP_SHORT) }
-}
 
 const HELP_SHORT: &str = "run with `-h` or `--help` for help";
 const HELP_LONG: &str = concat!(
