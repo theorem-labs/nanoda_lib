@@ -13,6 +13,7 @@ The binary takes the path to a JSON configuration file that describes the inputs
 Export files can be created with [lean4export](https://github.com/leanprover/lean4export).
 
 `nanoda_bin CONFIG --report-rejections` checks all declarations and writes one JSON object on standard output, such as `{"failed":["Example.bad"]}`. The names use the export's dotted spelling, without identifier escaping. An empty array gives exit status 0. A nonempty array gives status 1. An error that prevents a complete check gives a different nonzero status and no report. This mode does not run the pretty printer.
+Reporting mode requires a single export metadata header as the first record, in a numbered `3.1.x` format.
 
 ## Using the library
 

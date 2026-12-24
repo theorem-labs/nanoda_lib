@@ -35,3 +35,32 @@ fn invalid_export_has_no_declaration_report() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "{output:?}");
 }
+
+#[test]
+fn report_requires_one_supported_header_first() {
+    let (header, declarations) = EXPORT.split_once('\n').unwrap();
+    for (kind, input) in [
+        ("empty", String::new()),
+        ("missing", declarations.to_owned()),
+        ("late", format!("{declarations}{header}\n")),
+        ("duplicate", format!("{EXPORT}{header}\n")),
+        ("unsupported version", include_str!("../test_resources/RejectionReport/bad-version.ndjson").to_owned()),
+        ("partial", include_str!("../test_resources/RejectionReport/format-only.ndjson").to_owned()),
+    ] {
+        let output = check("test_resources/RejectionReport/serial.json", &input);
+        assert_eq!(output.status.code(), Some(2), "{kind}: {output:?}");
+        assert!(output.stdout.is_empty(), "{kind}: {output:?}");
+    }
+}
+
+#[test]
+fn undeclared_constant_universe_is_a_named_rejection() {
+    for (input, want) in [
+        (include_str!("../test_resources/RejectionReport/unbound-universe.ndjson"), json!({"failed": ["first", "second"]})),
+        (include_str!("../test_resources/RejectionReport/bound-universe-control.ndjson"), json!({"failed": ["second"]})),
+    ] {
+        let output = check("test_resources/RejectionReport/serial.json", input);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), want);
+    }
+}

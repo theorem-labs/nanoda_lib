@@ -1030,14 +1030,23 @@ impl Config {
     // Returns the export file, and a list of strings representing the names of "skipped" axioms
     // (axioms which were in the export file, but not allowed by the execution config).
     pub fn to_export_file<'a>(self) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
+        self.open_export(false)
+    }
+
+    /// Open an export with a single supported metadata header as its first record.
+    pub fn to_export_file_with_header<'a>(self) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
+        self.open_export(true)
+    }
+
+    fn open_export<'a>(self, strict_header: bool) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
         if let Some(pathbuf) = self.export_file_path.as_ref() {
             match OpenOptions::new().read(true).truncate(false).open(pathbuf) {
-                Ok(file) => crate::parser::parse_export_file(BufReader::new(file), self),
+                Ok(file) => crate::parser::parse_export(BufReader::new(file), self, strict_header),
                 Err(e) => Err(Box::from(format!("Failed to open export file: {:?}", e))),
             }
         } else if self.use_stdin {
             let reader = BufReader::new(std::io::stdin());
-            crate::parser::parse_export_file(reader, self)
+            crate::parser::parse_export(reader, self, strict_header)
         } else {
             panic!("Configuration file must specify en export file path or \"use_stdin\": true")
         }

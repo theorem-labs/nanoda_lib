@@ -389,15 +389,39 @@ pub fn parse_export_file<'p, R: BufRead>(
     config: Config,
 
 ) -> Result<(crate::util::ExportFile<'p>, Vec<String>), Box<dyn Error>> {
+    parse_export(buf_reader, config, false)
+}
+
+pub(crate) fn parse_export<'p, R: BufRead>(
+    buf_reader: R,
+    config: Config,
+    strict_header: bool,
+) -> Result<(crate::util::ExportFile<'p>, Vec<String>), Box<dyn Error>> {
     let mut parser = Parser::new(buf_reader, config);
     let mut line_buffer = String::new();
 
+    if strict_header {
+        let amt = parser.buf_reader.read_line(&mut line_buffer)?;
+        if amt == 0 {
+            return Err("Missing export metadata header".into());
+        }
+        let ExportJsonVal::Metadata(meta) = serde_json::from_str::<ExportJsonObject>(&line_buffer)?.val else {
+            return Err("Export metadata must be the first record".into());
+        };
+        check_semver(&meta)?;
+        let version = semver::Version::parse(&meta.format.version)?;
+        if !version.pre.is_empty() || !version.build.is_empty() {
+            return Err("Expected a numbered 3.1 export format".into());
+        }
+        parser.line_num += 1;
+        line_buffer.clear();
+    }
     loop {
         let amt = parser.buf_reader.read_line(&mut line_buffer)?;
         if amt == 0 {
             break
         }
-        parser.go1(line_buffer.as_str())?;
+        parser.go1(line_buffer.as_str(), strict_header)?;
         parser.line_num += 1;
         line_buffer.clear();
     }
@@ -613,11 +637,14 @@ impl<'a, R: BufRead> Parser<'a, R> {
         }
     }
 
-    fn go1(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
+    fn go1(&mut self, line: &str, strict_header: bool) -> Result<(), Box<dyn Error>> {
         use ExportJsonVal::*;
         let ExportJsonObject {val, i: assigned_idx} = serde_json::from_str::<ExportJsonObject>(line)?;
         match val {
             Metadata(json_val) => {
+                if strict_header {
+                    return Err("Duplicate export metadata header".into());
+                }
                 let _ = check_semver(&json_val)?;
             }
             NameStr {pre, str} => {

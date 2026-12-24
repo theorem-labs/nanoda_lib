@@ -291,7 +291,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(declar_info) = self.env.get_declar(&c_name).map(|x| x.info()).cloned() {
             if let (Check, Some(this_declar_info)) = (flag, self.declar_info) {
                 for c_uparam in self.ctx.read_levels(c_uparams).iter().copied() {
-                    assert!(self.ctx.all_uparams_defined(c_uparam, this_declar_info.uparams))
+                    require!(self.ctx.all_uparams_defined(c_uparam, this_declar_info.uparams))
                 }
             }
             self.ctx.subst_declar_info_levels(declar_info, c_uparams)
