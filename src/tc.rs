@@ -989,31 +989,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    /// Congruence of two applications. As `is_def_eq_app` in Lean's type_checker.cpp, the heads
+    /// are compared before the arguments, so that applications of different functions are refused
+    /// without comparing, and possibly reducing, their arguments.
     fn def_eq_app(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
-        let (f1, args1) = self.ctx.unfold_apps(x);
-        if args1.is_empty() {
-            return false
-        }
-
-        let (f2, args2) = self.ctx.unfold_apps(y);
-        if args2.is_empty() {
-            return false
-        }
-
-        if args1.len() != args2.len() {
-            return false
-        }
-
-        let args_eq = args1.into_iter().zip(args2).all(|(xx, yy)| self.def_eq(xx, yy));
-
-        if !args_eq {
-            return false
-        }
-
-        if !self.def_eq(f1, f2) {
-            return false
-        }
-        true
+        let (x_fun, x_args) = self.ctx.unfold_apps(x);
+        let (y_fun, y_args) = self.ctx.unfold_apps(y);
+        !x_args.is_empty()
+            && x_args.len() == y_args.len()
+            && self.def_eq(x_fun, y_fun)
+            && x_args.into_iter().zip(y_args).all(|(a, b)| self.def_eq(a, b))
     }
 
     pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
