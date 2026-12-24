@@ -87,6 +87,9 @@ impl<'p> ExportFile<'p> {
             Quot { .. } => self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
             Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } =>
                 self.with_tc_and_declar(*d.info(), |tc| {
+                    // As theorem-labs/lean4 v4.36-machcsl-r24's environment.cpp, which lets only the checker of a
+                    // definition, theorem or opaque constant switch to the closure (crate::equiv).
+                    tc.tc_cache.may_switch = true;
                     tc.check_declar_info(d).unwrap();
                     let inferred_type = tc.infer(*val, crate::tc::InferFlag::Check);
                     tc.assert_def_eq(inferred_type, d.info().ty);
@@ -1003,15 +1006,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
 
-    /// Records every success in `eq_cache`, as `is_def_eq` does with `cache_success` in Lean's
+    /// Records every success (`cache_success`), as `is_def_eq` does with `cache_success` in Lean's
     /// type_checker.cpp: a pair accepted by a quick check, which compares binders, can cost as much
     /// to accept again as one accepted after reduction.
     pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        self.tc_cache.core_steps += 1;
         let r = self.decide_def_eq(x, y);
         // An entry for identical pointers would never be read: `def_eq_quick_check` accepts them
-        // before it looks in `eq_cache`.
+        // before it looks for a recorded success.
         if r && x != y {
-            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
+            self.cache_success(x, y);
         }
         r
     }
@@ -1238,11 +1242,15 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if x == y {
             return Some(true)
         }
-        if self.tc_cache.eq_cache.contains(&SortedPair::new(x, y)) {
+        if let Some(equiv) = self.tc_cache.equiv.as_mut() {
+            if equiv.is_equiv(self.ctx, x, y) {
+                return Some(true)
+            }
+        } else if self.tc_cache.eq_cache.contains(&SortedPair::new(x, y)) {
             return Some(true)
         }
         if self.ctx.alpha_eq(x, y) {
-            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
+            self.cache_success(x, y);
             return Some(true)
         }
         if let Some(r) = self.def_eq_sort(x, y) {
@@ -1252,6 +1260,28 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return Some(r)
         }
         None
+    }
+
+    /// Keep a pair that `def_eq` found equal: in the closure once this checker switched to it, else in the pair cache,
+    /// switching when theorem-labs/lean4 v4.36-machcsl-r24's rule (`type_checker::record_success_pair`) holds.
+    fn cache_success(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) {
+        use crate::equiv::{Equiv, SWITCH_CORE_PER_PAIR, SWITCH_MIN_PAIRS};
+        if let Some(equiv) = self.tc_cache.equiv.as_mut() {
+            equiv.add(x, y);
+            return
+        }
+        if self.tc_cache.eq_cache.insert(SortedPair::new(x, y)) && self.tc_cache.may_switch {
+            self.tc_cache.success_pairs.push((x, y));
+            let pairs = self.tc_cache.success_pairs.len();
+            if pairs >= SWITCH_MIN_PAIRS && SWITCH_CORE_PER_PAIR * pairs as u64 >= self.tc_cache.core_steps {
+                let mut equiv = Equiv::new();
+                for (a, b) in std::mem::take(&mut self.tc_cache.success_pairs) {
+                    equiv.add(a, b);
+                }
+                self.tc_cache.equiv = Some(equiv);
+                self.tc_cache.may_switch = false;
+            }
+        }
     }
 
     fn failure_cache_contains(&self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {

@@ -857,6 +857,12 @@ pub(crate) struct TcCache<'t> {
     /// Values of the free variables standing for `let`-bound variables while the body of the `let`
     /// is being checked; `whnf` unfolds them lazily, as the reference kernel's local context does.
     pub(crate) let_vals: FxHashMap<ExprPtr<'t>, ExprPtr<'t>>,
+    /// The closure of `def_eq` successes once this checker switched to it (crate::equiv), the pairs of `eq_cache`
+    /// while it may still switch, and its `def_eq` calls.
+    pub(crate) equiv: Option<crate::equiv::Equiv<'t>>,
+    pub(crate) may_switch: bool,
+    pub(crate) success_pairs: Vec<(ExprPtr<'t>, ExprPtr<'t>)>,
+    pub(crate) core_steps: u64,
 }
 
 impl<'t> TcCache<'t> {
@@ -871,6 +877,10 @@ impl<'t> TcCache<'t> {
             defeq_fail_cache: new_fx_hash_set(),
             strong_cache: new_unique_hash_map(),
             let_vals: new_fx_hash_map(),
+            equiv: None,
+            may_switch: false,
+            success_pairs: Vec::new(),
+            core_steps: 0,
         }
     }
 
@@ -884,6 +894,14 @@ impl<'t> TcCache<'t> {
         self.defeq_fail_cache.clear();
         self.strong_cache.clear();
         self.let_vals.clear();
+        self.equiv = None;
+        self.may_switch = false;
+        self.success_pairs.clear();
+        self.core_steps = 0;
+        #[cfg(test)]
+        if crate::equiv::IN_INDUCTIVE_CHECKS.with(|c| c.get()) {
+            self.equiv = Some(crate::equiv::Equiv::new());
+        }
     }
 }
 
