@@ -6,3 +6,4 @@ mod pretty_printer;
 mod util;
 mod infer_let;
 mod def_eq;
+mod stack;

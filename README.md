@@ -28,7 +28,7 @@ Users can either specify a path to the export file to be checked, or set `"use_s
 
 `"num_threads"` sets the number of checking workers. If omitted or set to 0 or 1, checking runs serially in one worker.
 
-`"stack_size_bytes"` sets the requested stack size in bytes for each checking worker, including serial checking. It must be a positive integer and defaults to 32 mb. For example, `"stack_size_bytes": 1073741824` requests 1 GB per worker for proofs that require deeper recursion. This setting takes precedence over `RUST_MIN_STACK`; it does not change the stack used for parsing or pretty printing, or for direct library calls to `check_declar`.
+`"stack_size_bytes"` sets the requested stack size in bytes for each checking worker, including serial checking. It must be a positive integer and defaults to 1 GiB, which proofs that compare long chains of successors or unfold `Nat.rec` deeply need; the memory is reserved, and used only as deep as the recursion goes. For example, `"stack_size_bytes": 33554432` requests 32 MiB per worker. This setting takes precedence over `RUST_MIN_STACK`; it does not change the stack used for parsing or pretty printing, or for direct library calls to `check_declar`.
 
 The `"permitted_axioms"` list is where users specify the axioms an export file is permitted to use. For axioms to be permitted, they must be identified in the config file. The average Lean user will want to permit the three semi-official axioms, which are `Quot.sound`, `Classical.choice`, and `propext`, and most export files will also rely on `Lean.trustCompiler`.
 
@@ -57,7 +57,7 @@ An example configuration file:
     "export_file_path": "MyLeanProject/export",
     "use_stdin": false,
     "num_threads": 4,
-    "stack_size_bytes": 33554432,
+    "stack_size_bytes": 1073741824,
     "permitted_axioms": [
         "propext",
         "Classical.choice",

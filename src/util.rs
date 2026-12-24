@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 pub(crate) const fn default_true() -> bool { true }
 
-pub(crate) const fn default_stack_size_bytes() -> usize { 32 * 1024 * 1024 }
+pub(crate) const fn default_stack_size_bytes() -> usize { 1024 * 1024 * 1024 }
 
 pub(crate) type UniqueIndexSet<A> = IndexSet<A, BuildHasherDefault<UniqueHasher>>;
 pub(crate) type FxIndexSet<A> = IndexSet<A, BuildHasherDefault<FxHasher>>;
@@ -912,7 +912,7 @@ pub struct Config {
     pub num_threads: usize,
 
     /// Stack size in bytes for each checking worker, including serial checking.
-    /// Must be positive. Defaults to 32 MiB.
+    /// Must be positive. Defaults to 1 GiB.
     #[serde(default = "default_stack_size_bytes")]
     pub stack_size_bytes: usize,
 
