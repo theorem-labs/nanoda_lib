@@ -879,7 +879,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 (false, e_fun)
             }
             App { .. } => panic!(),
-            Local { .. } if self.tc_cache.let_vals.contains_key(&e_fun) => {
+            Local { .. } if self.tc_cache.let_vals.contains_key(&e_fun) => { // A let-bound variable unfolds to its value, as `whnf_fvar` in Lean's type_checker.cpp.
                 let v = self.tc_cache.let_vals[&e_fun];
                 let e = self.ctx.foldl_apps(v, args.into_iter());
                 (true, self.whnf_no_unfolding_aux(e, cheap_proj))
@@ -1253,7 +1253,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if x == y {
             return Some(true)
         }
-        if let Some(equiv) = self.tc_cache.equiv.as_mut() {
+        if let Some(equiv) = self.tc_cache.equiv.as_mut() { // As `quick_is_def_eq` (type_checker.cpp): the closure once switched, else the pair cache.
             if equiv.is_equiv(self.ctx, x, y) {
                 return Some(true)
             }
