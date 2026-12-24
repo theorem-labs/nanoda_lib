@@ -1003,7 +1003,20 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { assert!(self.def_eq(u, v)) }
 
+    /// Records every success in `eq_cache`, as `is_def_eq` does with `cache_success` in Lean's
+    /// type_checker.cpp: a pair accepted by a quick check, which compares binders, can cost as much
+    /// to accept again as one accepted after reduction.
     pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        let r = self.decide_def_eq(x, y);
+        // An entry for identical pointers would never be read: `def_eq_quick_check` accepts them
+        // before it looks in `eq_cache`.
+        if r && x != y {
+            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
+        }
+        r
+    }
+
+    fn decide_def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
         if let Some(easy) = self.def_eq_quick_check(x, y) {
             return easy
         }
@@ -1049,10 +1062,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
             }
         };
-        if result {
-            self.tc_cache.eq_cache.insert(SortedPair::new(x, y));
-        } else {
-            self.tc_cache.defeq_fail_cache.insert(defeq_fail_cache_key);        
+        if !result {
+            self.tc_cache.defeq_fail_cache.insert(defeq_fail_cache_key);
         }
         result
     }

@@ -1,0 +1,7 @@
+{
+  "export_file_path": "test_resources/DefEqCache/arrows.export",
+  "permitted_axioms": [],
+  "unpermitted_axiom_hard_error": true,
+  "nat_extension": true,
+  "print_success_message": true
+}

@@ -29,3 +29,20 @@ fn app_heads_differ_args_not_reduced() { accepts_all("test_resources/DefEqApp/he
 #[test]
 #[should_panic(expected = "assertion failed")]
 fn app_heads_differ_rejected() { rejects_one("test_resources/DefEqApp/heads_differ_nat.json") }
+
+/// `arrows 64 Nat = arrows 64 Nat'`, where `arrows (n + 1) t = arrows n t → arrows n t` is a
+/// term of 65 distinct nodes. Each pair of arrows is decided by comparing binders, and is met
+/// about `2 ^ 64` times unless its first answer is remembered.
+#[test]
+fn success_cache_binders() { accepts_all("test_resources/DefEqCache/arrows.json") }
+
+/// As `success_cache_binders`, with each arrow produced by reducing a `Nat.rec` application
+/// before the binders are compared.
+#[test]
+fn success_cache_binders_after_reduction() { accepts_all("test_resources/DefEqCache/arrows_by_rec.json") }
+
+/// `arrows 64 Nat = arrows 64 Nat' ∧ arrows 64 Nat = arrows 64 Bool`: the equalities recorded for
+/// the first conjunct must not decide the second.
+#[test]
+#[should_panic(expected = "assertion failed")]
+fn success_cache_rejects_other_base() { rejects_one("test_resources/DefEqCache/arrows_bad.json") }
