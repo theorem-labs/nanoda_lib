@@ -40,7 +40,7 @@ fn main() -> ExitCode {
 fn report_rejections(config_path: &Path) -> Result<bool, Box<dyn Error>> {
     let config = Config::try_from(config_path)?;
     let (export, _) = config.to_export_file_with_header()?;
-    let failed = export.rejected_declarations();
+    let failed = export.rejected_declarations().map_err(|e| format!("Invalid export: {e}"))?;
     let rejected = !failed.is_empty();
     println!("{}", serde_json::json!({ "failed": failed }));
     Ok(rejected)

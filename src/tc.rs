@@ -16,12 +16,12 @@ std::thread_local! {
     static REPORT_REJECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-struct DeclarationRejected;
+struct DeclarationRejected(String);
 
 pub(crate) fn reject_declaration(message: std::fmt::Arguments<'_>) -> ! {
     if REPORT_REJECTIONS.get() {
         // This is an invalid term, not a checker panic. Leave actual panics to the ordinary hook.
-        std::panic::resume_unwind(Box::new(DeclarationRejected));
+        std::panic::resume_unwind(Box::new(DeclarationRejected(message.to_string())));
     }
     panic!("{message}");
 }
@@ -108,11 +108,16 @@ pub struct TypeChecker<'x, 't, 'p> {
 impl<'p> ExportFile<'p> {
     /// The entry point for checking a declaration `d`.
     pub fn check_declar(&self, d: &Declar<'p>) {
+        self.check_exported_declar(d, false).unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn check_exported_declar(&self, d: &Declar<'p>, report_rejections: bool) -> Result<(), String> {
         use Declar::*;
         match d {
             Axiom { .. } => self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d)),
-            Inductive(..) => self.check_inductive_declar(d),
-            Quot { .. } => self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
+            Inductive(..) => return self.check_inductive_declar(d),
+            Quot { .. } => return self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
+            Constructor(_) | Recursor(_) if report_rejections => (),
             Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } =>
                 self.with_tc_and_declar(*d.info(), |tc| {
                     // As theorem-labs/lean4 v4.36-machcsl-r24's environment.cpp, which lets only the checker of a
@@ -167,6 +172,7 @@ impl<'p> ExportFile<'p> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Check all declarations in this export file using a single thread.
@@ -179,21 +185,21 @@ impl<'p> ExportFile<'p> {
     /// Check all declarations using workers with the configured stack size.
     /// Values of `num_threads` <= 1 run serially in one worker.
     pub fn check_all_declars(&self) {
-        self.check_worker_declarations(false);
+        self.check_worker_declarations(false).unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// Check all declarations and return the names of those rejected by the type checker.
     /// A panic or a failure to finish checking never returns a partial report.
-    pub fn rejected_declarations(&self) -> Vec<String> {
-        let names = self.check_worker_declarations(true);
+    pub fn rejected_declarations(&self) -> Result<Vec<String>, String> {
+        let names = self.check_worker_declarations(true)?;
         let mut names = self.with_ctx(|ctx| {
             names.into_iter().map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>()
         });
         names.sort_unstable();
-        names
+        Ok(names)
     }
 
-    fn check_worker_declarations(&self, report_rejections: bool) -> Vec<NamePtr<'p>> {
+    fn check_worker_declarations(&self, report_rejections: bool) -> Result<Vec<NamePtr<'p>>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let num_threads = self.config.num_threads.max(1);
         assert!(self.config.stack_size_bytes > 0, "stack_size_bytes must be greater than zero");
@@ -208,32 +214,44 @@ impl<'p> ExportFile<'p> {
                         .spawn_scoped(sco, || {
                             REPORT_REJECTIONS.set(report_rejections);
                             let mut rejected = Vec::new();
-                            let mut check = |declar: &Declar<'p>| {
+                            let mut check = |declar: &Declar<'p>| -> Result<(), String> {
                                 if !report_rejections {
-                                    self.check_declar(declar);
-                                    return;
+                                    return self.check_exported_declar(declar, false);
                                 }
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_declar(declar))) {
-                                    Ok(()) => (),
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                    self.check_exported_declar(declar, true)
+                                )) {
+                                    Ok(result) => result,
+                                    Err(payload) if payload.is::<DeclarationRejected>()
+                                        && matches!(declar, Declar::Inductive(_) | Declar::Quot { .. }) =>
+                                    {
+                                        let reason = &payload.downcast_ref::<DeclarationRejected>()
+                                            .expect("rejection payload").0;
+                                        Err(self.with_ctx(|ctx| format!(
+                                            "cannot reconstruct derived block {:?}: {reason}",
+                                            ctx.debug_print(declar.info().name),
+                                        )))
+                                    }
                                     Err(payload) if payload.is::<DeclarationRejected>() => {
                                         rejected.push(declar.info().name);
+                                        Ok(())
                                     }
                                     Err(payload) => std::panic::resume_unwind(payload),
                                 }
                             };
                             if num_threads == 1 {
-                                self.declars.values().for_each(check);
+                                self.declars.values().try_for_each(check)?;
                             } else {
                                 loop {
                                     let idx = task_num.fetch_add(1, Relaxed);
                                     if let Some((_, declar)) = self.declars.get_index(idx) {
-                                        check(declar);
+                                        check(declar)?;
                                     } else {
                                         break
                                     }
                                 }
                             }
-                            rejected
+                            Ok::<_, String>(rejected)
                         })
                         .unwrap_or_else(|e| {
                             panic!("failed to spawn checking thread {} with stack_size_bytes={}: {}", i, self.config.stack_size_bytes, e)
@@ -243,11 +261,11 @@ impl<'p> ExportFile<'p> {
             let mut rejected = Vec::new();
             for t in handles {
                 match t.join() {
-                    Ok(names) => rejected.extend(names),
+                    Ok(names) => rejected.extend(names?),
                     Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
-            rejected
+            Ok(rejected)
         })
     }
 }
@@ -1084,6 +1102,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     pub fn assert_def_eq(&mut self, u: ExprPtr<'t>, v: ExprPtr<'t>) { require!(self.def_eq(u, v)) }
+
+    pub(crate) fn check_derived_expr(
+        &mut self, name: NamePtr<'t>, field: &str, exported: ExprPtr<'t>, generated: ExprPtr<'t>,
+    ) -> Result<(), String> {
+        self.tc_cache.clear();
+        if self.def_eq(exported, generated) {
+            Ok(())
+        } else {
+            Err(format!("derived {field} differs for {:?}", self.ctx.debug_print(name)))
+        }
+    }
 
     /// Lean's `is_def_eq` (src/kernel/type_checker.cpp): `decide_def_eq`, then each success is
     /// recorded (`cache_success`), identical terms included, as `is_def_eq` records it. A pair

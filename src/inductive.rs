@@ -5,72 +5,22 @@ use crate::util::{FxHashSet, ExportFile, ExprPtr, FxIndexMap, LevelPtr, LevelsPt
 use std::sync::Arc;
 
 impl<'t, 'p: 't> ExportFile<'p> {
-    pub(crate) fn is_recursive(&self, ind_name: &NamePtr<'t>) -> bool {
-        match self.declars.get(ind_name).unwrap() {
-            Declar::Inductive(ind) => {
-                self.with_ctx(|ctx| {
-                    for ctor_name in ind.all_ctor_names.iter() {
-                        match self.declars.get(ctor_name).unwrap() {
-                            Declar::Constructor(ctor_data @ ConstructorData {..}) => {
-                                let mut ctor_ty = ctor_data.info.ty;
-                                while let Pi {binder_type, body, ..} = ctx.read_expr(ctor_ty) {
-                                    if ctx.find_const(binder_type, |n| ind.all_ind_names.iter().any(|nn| n == *nn)) {
-                                        return true
-                                    }
-                                    ctor_ty = body;
-                                }
-                            },
-                            _ => panic!("expected constructor")
-                        }
-                    }
-                    false
-                })
-
-            },
-            _ => panic!("Not an inductive declaration")
-        }
-    }
-
-    pub(crate) fn check_inductive_declar(&self, d: &Declar<'t>) {
-        let (ind, block_start, block_end, env_limit) = match d {
-            Declar::Inductive(ind) => {
-                // Assert computed `is_recursive` value matches the export file. Lean considers
-                // all types in a mutual block to be `is_rec: true` if any one of them is recursive.
-                let block_is_recursive = ind.all_ind_names.iter().any(|ind_name| self.is_recursive(ind_name));
-                assert_eq!(ind.is_recursive, block_is_recursive);
-                self.with_ctx(|ctx| {
-                    let nested_pfx = ctx.str1("_nested");
-                    assert!(!ctx.has_nested_pfx(ind.info.ty, nested_pfx));
-                    for ind_name in ind.all_ind_names.iter() {
-                        match self.declars.get(ind_name).unwrap() {
-                            Declar::Inductive(ind_data @ InductiveData {..}) => {
-                                assert!(!ctx.has_nested_pfx(ind_data.info.ty, nested_pfx))
-                            },
-                            _ => panic!("expected inductive declar")
-                        }
-                        
-                    }
-                    for ctor_name in ind.all_ctor_names.iter() {
-                        match self.declars.get(ctor_name).unwrap() {
-                            Declar::Constructor(ctor_data @ ConstructorData {..}) => {
-                                assert!(!ctx.has_nested_pfx(ctor_data.info.ty, nested_pfx))
-                            },
-                            _ => panic!("expected constructor")
-                        }
-                    }
-                });
-
-                let (start, size) = self.mutual_block_sizes.get(&ind.info.name).unwrap();
-                (ind, *start, start + size, crate::env::EnvLimit::ByIndex(start + size))
-            }
-            _ => panic!("expected inductive")
-        };
+    pub(crate) fn check_inductive_declar(&self, d: &Declar<'t>) -> Result<(), String> {
+        let Declar::Inductive(ind) = d else { unreachable!() };
+        let &(start, size) = self.mutual_block_sizes.get(&ind.info.name).unwrap();
+        let env_limit = crate::env::EnvLimit::ByIndex(start + size);
         self.with_ctx(|ctx| {
             // The **unmodified** types and constructors for all of the types in this mutual block.
             let unmodified_tys_ctors = ctx.with_tc(env_limit, |tc| {
                 tc.check_declar_info(d);
                 tc.collect_unmodified_mutuals(ind)
             });
+            let reserved = ctx.str1("_nested");
+            if unmodified_tys_ctors.iter().any(|ty| ctx.has_nested_pfx(ty.ty, reserved)
+                || ty.ctors.iter().any(|ctor| ctx.has_nested_pfx(ctor.ty, reserved)))
+            {
+                return Err("exported inductive refers to a private nested type".into());
+            }
 
             // Initialize the big chunk of state used throughout the process of checking
             // this inductive declaration.
@@ -91,13 +41,13 @@ impl<'t, 'p: 't> ExportFile<'p> {
                     }
                 }
             });
-            
-            for i in block_start..block_end {
-                if let (_, Declar::Recursor(rec_info)) = ctx.export_file.declars.get_index(i).unwrap() {
-                    for rr in rec_info.rec_rules.iter() {
-                        ctx.with_tc(env_limit, |tc| {
-                            tc.infer(rr.val, InferFlag::Check);
-                        })
+
+            // Exported rules refer to restored types from the base environment,
+            // not their temporary specializations used during reconstruction.
+            for i in start..start + size {
+                if let Some((_, Declar::Recursor(rec))) = ctx.export_file.declars.get_index(i) {
+                    for rule in rec.rec_rules.iter() {
+                        ctx.with_tc(env_limit, |tc| { tc.infer(rule.val, InferFlag::Check); });
                     }
                 }
             }
@@ -136,14 +86,16 @@ impl<'t, 'p: 't> ExportFile<'p> {
                         }
                         base
                     };
-                    tc.ctx.ck_recursor_names_simple(&d.info().name, all_rec_names);
-                    tc.restore_and_check(&st, &unmodified_tys_ctors, &ind.all_ind_names, &base_rec_names, &specialized_to_unspecialized_rec_names);
+                    tc.ctx.ck_recursor_names_simple(&d.info().name, all_rec_names)?;
+                    tc.restore_and_check(&st, &unmodified_tys_ctors, &ind.all_ind_names, &base_rec_names, &specialized_to_unspecialized_rec_names)
                 } else {
-                    tc.ctx.ck_recursor_names_simple(&d.info().name, recursors.iter().map(|x| x.info().name).collect());
-                    // Do the definitional equality assertions of new/old here.
-                    tc.assert_nonnested_tys_def_eq(ind, &st);
-                    tc.assert_nonnested_ctors_def_eq(&st);
-                    tc.assert_nonnested_recursors_def_eq(&st, &recursors);
+                    tc.ctx.ck_recursor_names_simple(&d.info().name, recursors.iter().map(|x| x.info().name).collect())?;
+                    tc.check_nonnested_types_and_ctors(ind, &st)?;
+                    for recursor in &recursors {
+                        let Declar::Recursor(rec) = recursor else { unreachable!() };
+                        tc.check_derived_recursor(rec)?;
+                    }
+                    Ok(())
                 }
             })
         })
@@ -165,17 +117,11 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// Require that the set of un-specialized names for the derived recursors matches the set
     /// of recursor names that appeared in the export file. Prevents addition to the environment 
     /// of new recursors that don't belong.
-    fn ck_recursor_names_simple(&self, ind_name: &NamePtr<'t>, derived: FxHashSet<NamePtr<'t>>) {
-        let from_parser = self.export_file.ind_name_to_recursor_names.get(ind_name).unwrap();
-        if &derived == from_parser {
-            return
+    fn ck_recursor_names_simple(&self, ind_name: &NamePtr<'t>, derived: FxHashSet<NamePtr<'t>>) -> Result<(), String> {
+        if self.export_file.ind_name_to_recursor_names.get(ind_name) == Some(&derived) {
+            Ok(())
         } else {
-            panic!(
-                "for inductive type {:?},\nexpected recursors {:?},\nwhile export file contained recursors {:?}",
-                self.debug_print(*ind_name),
-                self.debug_print(derived.iter().copied().collect::<Vec<_>>()),
-                self.debug_print(from_parser.iter().copied().collect::<Vec<_>>()),
-            )
+            Err(format!("derived recursor set differs for {:?}", self.debug_print(*ind_name)))
         }
     }
 
@@ -186,15 +132,30 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// Then assert that any of the inductive types in the temporary extension
     /// which are also in the export file are def_eq to those in the export file.
     fn mk_ind_tys_env_ext(&mut self, st: &InductiveCheckState<'t>) -> DeclarMap<'t> {
-        // This will be different from the export file's list if this is a nested.
-        let is_nested = !st.nested_to_unspecialized_ty_nofvars.is_empty();
+        let num_nested = st.nested_to_unspecialized_ty_nofvars.len();
+        let ind_names: FxHashSet<_> = st.all_inductives_incl_specialized.iter().map(|ty| ty.name).collect();
+        let mut is_recursive = false;
+        let mut is_reflexive = false;
+        for ty in &st.all_inductives_incl_specialized {
+            for ctor in &ty.ctors {
+                let mut ty = ctor.ty;
+                while let Pi { binder_type, body, .. } = self.read_expr(ty) {
+                    if self.find_const(binder_type, |name| ind_names.contains(&name)) {
+                        is_recursive = true;
+                        is_reflexive |= matches!(self.read_expr(binder_type), Pi { .. });
+                    }
+                    ty = body;
+                }
+            }
+        }
         let all_ind_names: Arc<[NamePtr]> = st.all_inductives_incl_specialized.iter().map(|x| x.name).collect();
         let mut env_extension = crate::util::new_fx_index_map();
         for (idx, inductive) in st.all_inductives_incl_specialized.iter().enumerate() {
             let t = Declar::Inductive(InductiveData {
                 info: DeclarInfo { name: inductive.name, ty: inductive.ty, uparams: st.uparams },
-                is_nested,
-                is_recursive: false,
+                num_nested,
+                is_recursive,
+                is_reflexive,
                 num_params: u16::try_from(st.local_params.len()).unwrap(),
                 num_indices: u16::try_from((st.local_indices[idx]).len()).unwrap(),
                 all_ind_names: all_ind_names.clone(),
@@ -1291,81 +1252,64 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         rec_rules
     }
 
-    // Assert that the inductive types being added to the extension which
-    // are also in the export file are definitionally equal.
-    fn assert_nonnested_tys_def_eq(&mut self, base_ind: &InductiveData<'t>, st: &InductiveCheckState<'t>) {
-        assert!(!st.is_nested());
-        for name in base_ind.all_ind_names.iter() {
-            match (self.env.get_old_declar(name), self.env.get_temp_declar(name)) {
-                (Some(Declar::Inductive(old)), Some(Declar::Inductive(new))) => {
-                    assert!(old.aux_data_ck(new));
-                    debug_assert!(!std::ptr::eq(old, new));
-                    self.tc_cache.clear();
-                    self.assert_def_eq(old.info.ty, new.info.ty);
+    fn check_derived_inductive(&mut self, name: NamePtr<'t>) -> Result<(), String> {
+        let (Some(Declar::Inductive(old)), Some(Declar::Inductive(new))) =
+            (self.env.get_old_declar(&name), self.env.get_temp_declar(&name))
+        else {
+            return Err(format!("missing inductive record for {:?}", self.ctx.debug_print(name)));
+        };
+        if !old.aux_data_ck(new) {
+            return Err(format!("derived inductive metadata differs for {:?}", self.ctx.debug_print(name)));
+        }
+        self.check_derived_expr(name, "inductive type", old.info.ty, new.info.ty)
+    }
+
+    fn check_nonnested_types_and_ctors(
+        &mut self, base_ind: &InductiveData<'t>, st: &InductiveCheckState<'t>,
+    ) -> Result<(), String> {
+        for name in base_ind.all_ind_names.iter().copied() {
+            self.check_derived_inductive(name)?;
+        }
+        for inductive in &st.all_inductives_incl_specialized {
+            for ctor in &inductive.ctors {
+                let (Some(Declar::Constructor(old)), Some(Declar::Constructor(new))) =
+                    (self.env.get_old_declar(&ctor.name), self.env.get_temp_declar(&ctor.name))
+                else {
+                    return Err(format!("missing constructor record for {:?}", self.ctx.debug_print(ctor.name)));
+                };
+                if !old.aux_data_ck(new) {
+                    return Err(format!("derived constructor metadata differs for {:?}", self.ctx.debug_print(ctor.name)));
                 }
-                _ => panic!(),
+                self.check_derived_expr(ctor.name, "constructor type", old.info.ty, new.info.ty)?;
             }
         }
+        Ok(())
     }
 
-    fn assert_nonnested_ctors_def_eq(&mut self, st: &InductiveCheckState<'t>) {
-        assert!(!st.is_nested());
-        for inductive in st.all_inductives_incl_specialized.iter() {
-            for ctor in inductive.ctors.iter() {
-                match (self.env.get_old_declar(&ctor.name), self.env.get_temp_declar(&ctor.name)) {
-                    (Some(Declar::Constructor(old)), Some(Declar::Constructor(new))) => {
-                        assert!(old.aux_data_ck(new));
-                        debug_assert!(!std::ptr::eq(old, new));
-                        self.tc_cache.clear();
-                        self.assert_def_eq(old.info.ty, new.info.ty);
-                    }
-                    _ => panic!(),
-                }
+    fn check_derived_recursor(&mut self, new: &RecursorData<'t>) -> Result<(), String> {
+        let name = new.info.name;
+        let Some(Declar::Recursor(old)) = self.env.get_old_declar(&name) else {
+            return Err(format!("missing recursor record for {:?}", self.ctx.debug_print(name)));
+        };
+        if !old.aux_data_ck(new) || old.rec_rules.len() != new.rec_rules.len()
+            || self.ctx.read_levels(old.info.uparams).len() != self.ctx.read_levels(new.info.uparams).len()
+            || !self.ctx.no_dupes_all_params(old.info.uparams)
+        {
+            return Err(format!("derived recursor metadata differs for {:?}", self.ctx.debug_print(name)));
+        }
+        // The independent checker's elimination universe may have a different binder name.
+        let old_ty = self.ctx.subst_expr_levels(old.info.ty, old.info.uparams, new.info.uparams);
+        self.check_derived_expr(name, "recursor type", old_ty, new.info.ty)?;
+        for (old_rule, new_rule) in old.rec_rules.iter().zip(new.rec_rules.iter()) {
+            if old_rule.ctor_name != new_rule.ctor_name
+                || old_rule.ctor_telescope_size_wo_params != new_rule.ctor_telescope_size_wo_params
+            {
+                return Err(format!("derived recursor rule metadata differs for {:?}", self.ctx.debug_print(name)));
             }
+            let old_rhs = self.ctx.subst_expr_levels(old_rule.val, old.info.uparams, new.info.uparams);
+            self.check_derived_expr(name, "recursor rule", old_rhs, new_rule.val)?;
         }
-    }
-
-    fn assert_nonnested_rec_rule_def_eq(
-        &mut self,
-        st: &InductiveCheckState<'t>,
-        old: LevelsPtr<'t>,
-        imported_rr: &RecRule<'t>,
-        constructed_rr: &RecRule<'t>,
-    ) {
-        assert!(!std::ptr::eq(imported_rr, constructed_rr));
-        // Should be structurally != because they come from different envs.
-        assert_ne!(imported_rr, constructed_rr);
-        assert!(!st.is_nested());
-        self.tc_cache.clear();
-        assert_eq!(imported_rr.ctor_name, constructed_rr.ctor_name);
-        assert_eq!(imported_rr.ctor_telescope_size_wo_params, constructed_rr.ctor_telescope_size_wo_params);
-        let rr_made_val = self.ctx.subst_expr_levels(constructed_rr.val, st.rec_uparams.unwrap(), old);
-        self.assert_def_eq(imported_rr.val, rr_made_val);
-    }
-
-    fn assert_nonnested_recursors_def_eq(&mut self, st: &InductiveCheckState<'t>, recursors: &Vec<Declar<'t>>) {
-        assert!(!st.is_nested());
-        for new_rec in recursors {
-            match (self.env.get_old_declar(&new_rec.info().name), new_rec) {
-                (
-                    Some(old @ Declar::Recursor(old_r @ RecursorData { rec_rules: old_rec_rules, .. })),
-                    new @ Declar::Recursor(new_r @ RecursorData { rec_rules: new_rec_rules, .. })
-                ) => {
-                    self.tc_cache.clear();
-                    assert!(old_r.aux_data_ck(new_r));
-                    assert!(!std::ptr::eq(old, new));
-                    // Should be structurally != because they come from different envs.
-                    assert_ne!(old, new);
-                    let imported_w_new_uparams = self.ctx.subst_expr_levels(old.info().ty, old.info().uparams, st.rec_uparams.unwrap());
-                    self.assert_def_eq(imported_w_new_uparams, new.info().ty);
-                    assert_eq!(old_rec_rules.len(), new_rec_rules.len());
-                    for (r_old, r_new) in old_rec_rules.iter().zip(new_rec_rules.iter()) {
-                        self.assert_nonnested_rec_rule_def_eq(st, old.info().uparams, r_old, r_new)
-                    }
-                }
-                _ => panic!("Expected (Declar::Recursor, Declar::Recursor)"),
-            };
-        }
+        Ok(())
     }
 
     fn mk_recursor_aux(
@@ -1703,60 +1647,15 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
-    fn check_restored_recursor1(
+    fn check_restored_recursor(
         &mut self,
         st: &InductiveCheckState<'t>,
-        // The list of names in the mutual block, NOT including
-        // the temporary nested declarations.
         ind_names_no_specialized: &Arc<[NamePtr<'t>]>,
         nested_rec_name_to_rec_name: &FxIndexMap<NamePtr<'t>, NamePtr<'t>>,
         rec_name: NamePtr<'t>,
-    ) {
+    ) -> Result<(), String> {
         let restored = self.restore_recursor1(st, ind_names_no_specialized, nested_rec_name_to_rec_name, rec_name);
-        let resolved_rec_name = nested_rec_name_to_rec_name.get(&rec_name).copied().unwrap_or(rec_name);
-        match self.env.get_old_declar(&resolved_rec_name) {
-            Some(Declar::Recursor(original @ RecursorData { .. })) => {
-                assert!(original.aux_data_ck(&restored));
-                assert_eq!(
-                    self.ctx.read_levels(original.info.uparams).len(),
-                    self.ctx.read_levels(restored.info.uparams).len(),
-                    "recursor universe parameter count mismatch for {:?}",
-                    self.ctx.debug_print(resolved_rec_name),
-                );
-                // Align the imported type and rules by universe parameter position,
-                // allowing consistent renaming while checking the order of parameters.
-                let original_ty = self.ctx.subst_expr_levels(
-                    original.info.ty, original.info.uparams, restored.info.uparams,
-                );
-                self.tc_cache.clear();
-                self.assert_def_eq(original_ty, restored.info.ty);
-                // have to do the rec rules as well.
-                assert_eq!(original.rec_rules.len(), restored.rec_rules.len());
-                for i in 0..original.rec_rules.len() {
-                    let old = original.rec_rules[i];
-                    let new = restored.rec_rules[i];
-                    assert_eq!(old.ctor_name, new.ctor_name);
-                    // Iota reduction uses this count to separate parameters from fields;
-                    // restoring nested must preserve the reconstructed field count.
-                    assert_eq!(
-                        old.ctor_telescope_size_wo_params,
-                        new.ctor_telescope_size_wo_params,
-                        "recursor rule field count mismatch for {:?} in {:?}",
-                        self.ctx.debug_print(old.ctor_name),
-                        self.ctx.debug_print(resolved_rec_name),
-                    );
-                    let old_val = self.ctx.subst_expr_levels(old.val, original.info.uparams, restored.info.uparams);
-                    self.tc_cache.clear();
-                    self.assert_def_eq(old_val, new.val);
-                }
-            }
-            // A recursor moved to a later block is hidden by the environment
-            // cutoff; we must find it within the current cutoff.
-            _ => panic!(
-                "expected exported recursor {:?} within the inductive block's environment",
-                self.ctx.debug_print(resolved_rec_name),
-            ),
-        }
+        self.check_derived_recursor(&restored)
     }
 
     fn restore_recursors(
@@ -1766,22 +1665,23 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         ind_names_no_specialized: &Arc<[NamePtr<'t>]>,
         // e.g. `Lean.Syntax.Node.rec`, `SExpr.rec`
         base_rec_names: &FxHashSet<NamePtr<'t>>
-    ) {
+    ) -> Result<(), String> {
         // Check the recursors for the base inductives (NOT the specialized types)
         for rec_name in base_rec_names.iter().copied() {
-            self.check_restored_recursor1(st, ind_names_no_specialized, specialized_rec_name_to_rec_name, rec_name)
+            self.check_restored_recursor(st, ind_names_no_specialized, specialized_rec_name_to_rec_name, rec_name)?;
         }
 
         // Check the recursors constructed for the specialized types,
         // like `_nested.Array_1.rec` after restoring it to `Lean.Syntax.rec_1`
         for specialized_ty_rec_name in specialized_rec_name_to_rec_name.keys().copied() {
-            self.check_restored_recursor1(
+            self.check_restored_recursor(
                 st,
                 ind_names_no_specialized,
                 specialized_rec_name_to_rec_name,
                 specialized_ty_rec_name,
-            )
+            )?;
         }
+        Ok(())
     }
 
     fn check_restored_ctor1(
@@ -1789,12 +1689,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         st: &InductiveCheckState<'t>,
         rec_name_map: &FxIndexMap<NamePtr<'t>, NamePtr<'t>>,
         old_ctor: &ConstructorData<'t>,
-    ) {
-        let new_ctor @ ConstructorData { .. } = self.env.get_constructor(&old_ctor.info.name).unwrap();
-        assert!(old_ctor.aux_data_ck(&new_ctor));
+    ) -> Result<(), String> {
+        let name = old_ctor.info.name;
+        let new_ctor = self.env.get_constructor(&name).unwrap();
+        if !old_ctor.aux_data_ck(new_ctor) {
+            return Err(format!("derived constructor metadata differs for {:?}", self.ctx.debug_print(name)));
+        }
         let new_ty = self.restore_e(st, new_ctor.info.ty, rec_name_map);
-        self.tc_cache.clear();
-        self.assert_def_eq(old_ctor.info.ty, new_ty);
+        self.check_derived_expr(name, "constructor type", old_ctor.info.ty, new_ty)
     }
 
     fn restore_and_check(
@@ -1804,27 +1706,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         ind_names_no_specialized: &Arc<[NamePtr<'t>]>,
         base_rec_names: &FxHashSet<NamePtr<'t>>,
         specialized_to_unspecialized_rec_names: &FxIndexMap<NamePtr<'t>, NamePtr<'t>>,
-    ) {
-        for unmodified_ind_type in unmodified_mutuals.iter() {
-            match (
-                self.env.get_old_declar(&unmodified_ind_type.name),
-                self.env.get_temp_declar(&unmodified_ind_type.name),
-            ) {
-                (Some(Declar::Inductive(old)), Some(Declar::Inductive(new))) => {
-                    assert!(old.aux_data_ck(new));
-                    debug_assert!(!std::ptr::eq(old, new));
-                    self.tc_cache.clear();
-                    self.assert_def_eq(old.info.ty, new.info.ty);
-                }
-                _ => panic!(),
-            }
+    ) -> Result<(), String> {
+        for unmodified_ind_type in unmodified_mutuals {
+            self.check_derived_inductive(unmodified_ind_type.name)?;
 
             for ctor in unmodified_ind_type.ctors.iter() {
                 let ctor = match self.env.get_old_declar(&ctor.name) {
                     Some(Declar::Constructor(c)) => c.clone(),
-                    _ => panic!(),
+                    _ => return Err(format!("missing constructor record for {:?}", self.ctx.debug_print(ctor.name))),
                 };
-                self.check_restored_ctor1(st, &specialized_to_unspecialized_rec_names, &ctor);
+                self.check_restored_ctor1(st, specialized_to_unspecialized_rec_names, &ctor)?;
             }
         }
         self.restore_recursors(st, &specialized_to_unspecialized_rec_names, ind_names_no_specialized, base_rec_names)

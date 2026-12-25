@@ -488,6 +488,12 @@ pub(crate) fn parse_export<'p, R: BufRead>(
     }
     
     let name_cache = parser.dag.mk_name_cache();
+    if strict_header {
+        let quotients = parser.declars.values().filter(|d| matches!(d, Declar::Quot { .. })).count();
+        if quotients != 0 && quotients != 4 {
+            return Err("Incomplete quotient block".into());
+        }
+    }
     // Maps inductive names to exported recursor names. This is later reused in the inductive
     // module to require that the set of derived recursors matches the set of exported recursors,
     // so that additional "unassociated" recursors cannot be added to the environment.
@@ -495,11 +501,10 @@ pub(crate) fn parse_export<'p, R: BufRead>(
     for declar in parser.declars.values() {
         match declar {
             Declar::Constructor(ConstructorData {inductive_name, info, ..}) => {
-                match parser.declars.get(inductive_name).unwrap() {
-                    Declar::Inductive(InductiveData {all_ctor_names, ..}) => {
-                        assert!(all_ctor_names.contains(&info.name))
-                    },
-                    _ => panic!("failed to find inductive {:?}", parser.name_to_string(*inductive_name))
+                if !matches!(parser.declars.get(inductive_name),
+                    Some(Declar::Inductive(ind)) if ind.all_ctor_names.contains(&info.name))
+                {
+                    return Err(format!("Invalid owner of constructor {}", parser.name_to_string(info.name)).into());
                 }
             }
             Declar::Recursor(RecursorData {all_inductives, info, ..}) => {
@@ -603,9 +608,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
         ctors: &[Constructor],
         recs: &[Recursor],
     ) -> Result<(), Box<dyn Error>> {
-        fn same_names(names: &[u32], expected: &FxHashSet<u32>) -> bool {
-            names.len() == expected.len() && names.iter().copied().collect::<FxHashSet<_>>() == *expected
-        }
+        let type_order: Vec<_> = types.iter().map(|ty| ty.name).collect();
 
         let error = |message: String| -> Box<dyn Error> {
             format!("invalid inductive block at line {}: {}", self.line_num + 1, message).into()
@@ -624,29 +627,38 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
 
-        let type_names = types.iter().map(|t| t.name).collect::<FxHashSet<_>>();
+        let type_infos: FxHashMap<_, _> = types.iter().map(|ty| (ty.name, ty)).collect();
         let mut ctors_by_type = new_fx_hash_map();
         for ctor in ctors {
-            if !type_names.contains(&ctor.induct) {
+            let Some(inductive) = type_infos.get(&ctor.induct) else {
                 return Err(error(format!("constructor {} must belong to an inductive in the same block", ctor.name)))
+            };
+            if ctor.is_unsafe || ctor.num_params != inductive.num_params || ctor.uparams != inductive.uparams
+                || inductive.ctors.get(usize::from(ctor.cidx)) != Some(&ctor.name)
+            {
+                return Err(error(format!("invalid metadata for constructor {}", ctor.name)));
             }
             ctors_by_type.entry(ctor.induct).or_insert_with(new_fx_hash_set).insert(ctor.name);
         }
 
         let empty = new_fx_hash_set();
         for ty in types {
-            if !same_names(&ty.all, &type_names) {
-                return Err(error(format!("inductive {} must list exactly the block's types without duplicates", ty.name)))
+            if ty.is_unsafe || ty.all != type_order
+                || ty.num_params != types[0].num_params || ty.uparams != types[0].uparams
+            {
+                return Err(error(format!("invalid metadata for inductive type {}", ty.name)));
             }
             let expected_ctors = ctors_by_type.get(&ty.name).unwrap_or(&empty);
-            if !same_names(&ty.ctors, expected_ctors) {
+            if ty.ctors.len() != expected_ctors.len()
+                || ty.ctors.iter().copied().collect::<FxHashSet<_>>() != *expected_ctors
+            {
                 return Err(error(format!("inductive {} must list exactly its constructors in this block without duplicates", ty.name)))
             }
         }
 
         for rec in recs {
-            if !same_names(&rec.all, &type_names) {
-                return Err(error(format!("recursor {} must list exactly the block's types without duplicates", rec.name)))
+            if rec.is_unsafe || rec.all != type_order {
+                return Err(error(format!("invalid metadata for recursor {}", rec.name)))
             }
             // Rule constructors may belong to earlier container types for a
             // nested inductive. Reconstruction validates those associations.
@@ -965,20 +977,30 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 let definition = Declar::Opaque { info, val };
                 assert!(self.declars.insert(name, definition).is_none());
             }
-            Quot {name, ty, uparams, ..} => {
+            Quot {name, ty, uparams, kind} => {
                 let name = self.get_name_ptr(name);
+                let expected = match kind {
+                    QuotKind::Ty => "Quot",
+                    QuotKind::Ctor => "Quot.mk",
+                    QuotKind::Lift => "Quot.lift",
+                    QuotKind::Ind => "Quot.ind",
+                };
+                if self.name_to_string(name) != expected {
+                    return Err(format!("Invalid name or kind for quotient declaration {expected}").into());
+                }
                 let ty = self.get_expr_ptr(ty);
                 let uparams = self.get_uparams_ptr(&uparams);
                 let info = DeclarInfo { name, ty, uparams };
                 let quot = Declar::Quot { info };
-                assert!(self.declars.insert(name, quot).is_none());
+                if self.declars.insert(name, quot).is_some() {
+                    return Err(format!("Duplicate quotient declaration {expected}").into());
+                }
             }
             Inductive {ind_vals, ctor_vals, rec_vals} => {
                 self.check_inductive_block(&ind_vals, &ctor_vals, &rec_vals)?;
                 let block_start = self.declars.len();
                 let block_size = ind_vals.len() + ctor_vals.len() + rec_vals.len();
-                for IndInfo {name, ty, uparams, all, ctors, is_rec, num_nested, num_params, num_indices, is_unsafe, ..} in ind_vals {
-                    assert!(!is_unsafe);
+                for IndInfo {name, ty, uparams, all, ctors, is_rec, is_reflexive, num_nested, num_params, num_indices, ..} in ind_vals {
                     let name = self.get_name_ptr(name);
                     self.mutual_block_sizes.insert(name, (block_start, block_size));
                     let uparams = self.get_uparams_ptr(&uparams);
@@ -988,16 +1010,18 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     let inductive = Declar::Inductive(InductiveData {
                         info: DeclarInfo { name, uparams, ty },
                         is_recursive: is_rec,
-                        is_nested: num_nested > 0,
+                        num_nested: usize::from(num_nested),
+                        is_reflexive,
                         num_params,
                         num_indices,
                         all_ind_names,
                         all_ctor_names,
                     });
-                    assert!(self.declars.insert(name, inductive).is_none());
+                    if self.declars.insert(name, inductive).is_some() {
+                        return Err("Duplicate inductive declaration".into());
+                    }
                 }
-                for Constructor {name, uparams, ty, is_unsafe, induct, cidx, num_params, num_fields, ..}  in ctor_vals {
-                    assert!(!is_unsafe);
+                for Constructor {name, uparams, ty, induct, cidx, num_params, num_fields, ..} in ctor_vals {
                     let name = self.get_name_ptr(name);
                     let ty = self.get_expr_ptr(ty);
                     let uparams = self.get_uparams_ptr(&uparams);
@@ -1011,10 +1035,11 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         num_params,
                         num_fields,
                     });
-                    assert!(self.declars.insert(name, ctor).is_none());
+                    if self.declars.insert(name, ctor).is_some() {
+                        return Err("Duplicate constructor declaration".into());
+                    }
                 }
-                for Recursor {name, uparams, ty, rules, is_unsafe, num_params, num_indices, num_motives, num_minors, k, all, ..} in rec_vals {
-                    assert!(!is_unsafe);
+                for Recursor {name, uparams, ty, rules, num_params, num_indices, num_motives, num_minors, k, all, ..} in rec_vals {
                     let name = self.get_name_ptr(name);
                     let ty = self.get_expr_ptr(ty);
                     let uparams = self.get_uparams_ptr(&uparams);
@@ -1037,7 +1062,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         rec_rules: Arc::from(rules),
                         is_k: k,
                     });
-                    assert!(self.declars.insert(name, recursor).is_none())
+                    if self.declars.insert(name, recursor).is_some() {
+                        return Err("Duplicate recursor declaration".into());
+                    }
                 }
             }
         }

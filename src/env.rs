@@ -1,7 +1,6 @@
 use crate::util::{ExprPtr, FxHashMap, FxIndexMap, LevelsPtr, NamePtr};
 use std::sync::Arc;
 use serde::Deserialize;
-use std::collections::HashSet;
 
 /// Reducibility hints accompany definitions; used to determine how
 /// to unfold expressions in order to most efficiently proceed.
@@ -69,9 +68,9 @@ pub struct InductiveData<'a> {
     pub(crate) info: DeclarInfo<'a>,
     /// `true` when recursive (that is, the inductive type appears as an argument in a constructor).
     pub(crate) is_recursive: bool,
-    /// `true` when this typs is a nested inductive
-    #[allow(dead_code)]
-    pub(crate) is_nested: bool,
+    /// Number of auxiliary inductive types generated during nested specialization.
+    pub(crate) num_nested: usize,
+    pub(crate) is_reflexive: bool,
     /// All inductive types in a mutual block must have the same parameters, though this
     /// does not exactly hold for nested inductives.
     pub(crate) num_params: u16,
@@ -90,12 +89,15 @@ impl<'a> InductiveData<'a> {
         self.info.name == temp.info.name &&
         self.num_params == temp.num_params &&
         self.num_indices == temp.num_indices &&
-        self.is_nested == temp.is_nested &&
-        (self.all_ctor_names.iter().collect::<HashSet<_>>() == temp.all_ctor_names.iter().collect::<HashSet<_>>()) &&
-        if temp.is_nested {
-            self.all_ind_names.iter().collect::<HashSet<_>>().is_subset(&temp.all_ind_names.iter().collect::<HashSet<_>>())
+        self.num_nested == temp.num_nested &&
+        self.is_recursive == temp.is_recursive &&
+        self.is_reflexive == temp.is_reflexive &&
+        self.info.uparams == temp.info.uparams &&
+        self.all_ctor_names == temp.all_ctor_names &&
+        if temp.num_nested != 0 {
+            temp.all_ind_names.starts_with(&self.all_ind_names)
         } else {
-            self.all_ind_names.iter().collect::<HashSet<_>>() == temp.all_ind_names.iter().collect::<HashSet<_>>()
+            self.all_ind_names == temp.all_ind_names
         }
     }
 }
@@ -127,6 +129,7 @@ pub struct ConstructorData<'a> {
 impl<'a> ConstructorData<'a> {
     pub fn aux_data_ck(&self, other: &Self) -> bool {
         self.info.name == other.info.name &&
+        self.info.uparams == other.info.uparams &&
         self.inductive_name == other.inductive_name &&
         self.ctor_idx == other.ctor_idx &&
         self.num_params == other.num_params &&
@@ -160,7 +163,7 @@ impl<'a> RecursorData<'a> {
         self.num_minors == other.num_minors &&
         self.is_k == other.is_k &&
         self.info.name == other.info.name &&
-        (self.all_inductives.iter().collect::<HashSet<_>>() == other.all_inductives.iter().collect::<HashSet<_>>())
+        self.all_inductives == other.all_inductives
     }
 }
 
