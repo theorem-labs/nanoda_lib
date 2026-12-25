@@ -63,12 +63,15 @@ fn inductive_with_non_transitive_field_types() { check_all("test_resources/Closu
 #[should_panic]
 fn recursor_refused_although_closure_joins_its_types() { check_inductives("test_resources/Closure/bad_recursor.json") }
 
-/// The control of the test above: when an inductive check answers from the closure of the comparisons it already
-/// accepted, `a true` and `c true` fall into one class and the bad recursor passes.
+/// Even when type checking can use the comparison closure, generated record
+/// validation cannot use it to accept a differently written recursor.
 #[test]
-fn control_closure_in_inductive_checks_accepts_bad_recursor() {
+fn recursor_refused_even_with_closure_enabled() {
     crate::equiv::IN_INDUCTIVE_CHECKS.with(|c| c.set(true));
-    check_inductives("test_resources/Closure/bad_recursor.json");
+    check_inductives("test_resources/Closure/honest.json");
+    let error = catch_unwind(|| check_inductives("test_resources/Closure/bad_recursor.json"))
+        .expect_err("a differently written recursor must be refused");
+    assert!(error.downcast_ref::<String>().is_some_and(|message| message.contains("derived recursor")), "{error:?}");
 }
 
 /// `both` switches to the closure in its first conjunct, and its second conjunct is accepted after the switch.

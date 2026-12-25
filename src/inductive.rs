@@ -4,10 +4,15 @@ use crate::tc::{InferFlag, TypeChecker};
 use crate::util::{FxHashSet, ExportFile, ExprPtr, FxIndexMap, LevelPtr, LevelsPtr, NamePtr, TcCtx, new_fx_hash_set};
 use std::sync::Arc;
 
+fn checked_arity(count: usize) -> u16 {
+    u16::try_from(count).unwrap_or_else(|_| crate::tc::reject!("inductive arity {count} exceeds the supported range"))
+}
+
 impl<'t, 'p: 't> ExportFile<'p> {
     pub(crate) fn check_inductive_declar(&self, d: &Declar<'t>) -> Result<(), String> {
         let Declar::Inductive(ind) = d else { unreachable!() };
-        let &(start, size) = self.mutual_block_sizes.get(&ind.info.name).unwrap();
+        let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
+            .ok_or("missing inductive block")?;
         let env_limit = crate::env::EnvLimit::ByIndex(start + size);
         self.with_ctx(|ctx| {
             // The **unmodified** types and constructors for all of the types in this mutual block.
@@ -157,7 +162,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 is_recursive,
                 is_reflexive,
                 num_params: u16::try_from(st.local_params.len()).unwrap(),
-                num_indices: u16::try_from((st.local_indices[idx]).len()).unwrap(),
+                num_indices: checked_arity(st.local_indices[idx].len()),
                 all_ind_names: all_ind_names.clone(),
                 all_ctor_names: inductive.ctors.iter().map(|x| x.name).collect(),
             });
@@ -174,11 +179,12 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             for (idx, ctor) in inductive.ctors.iter().copied().enumerate() {
                 let info = DeclarInfo { name: ctor.name, ty: ctor.ty, uparams: nest_st.uparams };
                 let num_params = u16::try_from(nest_st.local_params.len()).unwrap();
-                let num_fields = self.pi_telescope_size(ctor.ty) - num_params;
+                let num_fields = self.pi_telescope_size(ctor.ty).checked_sub(num_params)
+                    .unwrap_or_else(|| crate::tc::reject!("constructor has fewer binders than inductive parameters"));
                 let d = Declar::Constructor(ConstructorData {
                     info,
                     inductive_name: inductive.name,
-                    ctor_idx: u16::try_from(idx).unwrap(),
+                    ctor_idx: checked_arity(idx),
                     num_params,
                     num_fields,
                 });
@@ -320,7 +326,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     ) -> InductiveCheckState<'t> {
         // Free variables for the block's paramters, and the instantiated end
         // of the telescope for the type being checked (the 0th type).
-        let (local_params, _instd) = self.get_local_params(unmodified_tys_ctors[0].ty, t_from_file.num_params);
+        let (local_params, _instd) = self.get_local_params(unmodified_tys_ctors[0].ty, t_from_file.num_params, true);
 
         let mut st = InductiveCheckState::new(
             t_from_file.info.uparams,
@@ -363,7 +369,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             let mut new_ctors_for_i = Vec::new();
             for adjusted_ctor in (st.all_inductives_incl_specialized[i].clone()).ctors.iter() {
                 let (ctor_local_params, ctor_type_instd) =
-                    self.get_local_params(adjusted_ctor.ty, u16::try_from(st.local_params.len()).unwrap());
+                    self.get_local_params(adjusted_ctor.ty, u16::try_from(st.local_params.len()).unwrap(), false);
                 let replaced_ctor_wo_params = self.replace_all_nested(ctor_type_instd, st, &ctor_local_params);
                 let replaced_ctor_w_params =
                     self.ctx.abstr_pis(ctor_local_params.iter().copied(), replaced_ctor_wo_params);
@@ -393,15 +399,47 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         };
     }
 
+    // Mirror Lean's consumeTypeAnnotations when building kernel locals.
+    fn mk_inductive_local(
+        &mut self, binder: NamePtr<'t>, style: BinderStyle, mut ty: ExprPtr<'t>,
+    ) -> ExprPtr<'t> {
+        let annotation = |ctx: &TcCtx<'t, 'p>, head: ExprPtr<'t>, arity| {
+            let Const { name, .. } = ctx.read_expr(head) else { return false };
+            let crate::name::Name::Str(prefix, suffix, _) = ctx.read_name(name) else { return false };
+            prefix == ctx.anonymous() && matches!((ctx.read_string(suffix).as_ref(), arity),
+                ("outParam" | "semiOutParam", 1) | ("optParam" | "autoParam", 2))
+        };
+        while let App { fun, arg, .. } = self.ctx.read_expr(ty) {
+            if annotation(self.ctx, fun, 1) {
+                ty = arg;
+            } else if let App { fun: head, arg: domain, .. } = self.ctx.read_expr(fun) {
+                if !annotation(self.ctx, head, 2) {
+                    break;
+                }
+                ty = domain;
+            } else {
+                break;
+            }
+        }
+        self.ctx.mk_unique(binder, style, ty)
+    }
+
     /// Return a sequence of expressions which are free variables corresponding to the
     /// inductive type's parameters, also returning the end of the telescope instantiated
     /// with the parameters.
-    fn get_local_params(&mut self, mut e: ExprPtr<'t>, num_params: u16) -> (Vec<ExprPtr<'t>>, ExprPtr<'t>) {
+    fn get_local_params(
+        &mut self, mut e: ExprPtr<'t>, num_params: u16, for_recursor: bool,
+    ) -> (Vec<ExprPtr<'t>>, ExprPtr<'t>) {
         let mut param_locals = Vec::with_capacity(num_params as usize);
         for _ in 0..num_params {
             match self.ctx.read_expr(e) {
                 Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let local_ = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                    // Constructors keep their exported binder types when rebuilding nested signatures.
+                    let local_ = if for_recursor {
+                        self.mk_inductive_local(binder_name, binder_style, binder_type)
+                    } else {
+                        self.ctx.mk_unique(binder_name, binder_style, binder_type)
+                    };
                     e = self.ctx.inst(body, &[local_]);
                     e = self.whnf(e);
                     param_locals.push(local_);
@@ -434,7 +472,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 ind_ty_cursor = self.ctx.inst(body, &[st.local_params[i]]);
                 ind_ty_cursor = self.whnf(ind_ty_cursor);
             } else {
-                let local_ = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                let local_ = self.mk_inductive_local(binder_name, binder_style, binder_type);
                 ind_ty_cursor = self.ctx.inst(body, &[local_]);
                 ind_ty_cursor = self.whnf(ind_ty_cursor);
                 indices_locals.push(local_)
@@ -464,7 +502,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 ind_ty_cursor = self.ctx.inst(body, &[st.local_params[i]]);
                 ind_ty_cursor = self.whnf(ind_ty_cursor);
             } else {
-                let local_ = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                let local_ = self.mk_inductive_local(binder_name, binder_style, binder_type);
                 ind_ty_cursor = self.ctx.inst(body, &[local_]);
                 ind_ty_cursor = self.whnf(ind_ty_cursor);
                 indices_locals.push(local_)
@@ -472,7 +510,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             i += 1;
         }
         let codom_level = self.ensure_sort(ind_ty_cursor);
-        assert!(self.ctx.eq_antisymm(codom_level, st.block_codom.unwrap()));
+        crate::tc::require!(self.ctx.eq_antisymm(codom_level, st.block_codom.unwrap()),
+            "mutual inductive members have different result universes");
         st.local_indices.push(indices_locals);
         st.ind_consts.push(self.ctx.mk_const(ind.name, st.uparams));
     }
@@ -524,7 +563,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return None
         }
         if loose_bvars {
-            panic!("nested types cannot contain locals (loose bvars found)")
+            crate::tc::reject!("nested type contains loose bound variables")
         }
         Some(ind_ty_declar.clone())
     }
@@ -536,7 +575,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ctors = {
             let mut out = Vec::new();
             for ctor_name in t.all_ctor_names.as_ref() {
-                out.push(header_of_ctor(self.env.get_constructor(ctor_name).unwrap()));
+                let ctor = self.env.get_constructor(ctor_name)
+                    .unwrap_or_else(|| crate::tc::reject!("missing constructor of an inductive prerequisite"));
+                out.push(header_of_ctor(ctor));
             }
             out
         };
@@ -550,7 +591,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut all_inductives = Vec::new();
         // Get all of the mutual inductives, but don't re-insert the base type.
         for n in t_from_file.all_ind_names.iter() {
-            let t = self.env.get_inductive(n).unwrap();
+            let t = self.env.get_inductive(n)
+                .unwrap_or_else(|| crate::tc::reject!("missing mutual inductive member"));
             all_inductives.push(self.header_of_ty(t));
         }
         all_inductives
@@ -743,7 +785,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     if self.has_ind_occ(binder_type, st.ind_consts.as_ref()) {
                         crate::tc::reject!("non-positive occurrence");
                     }
-                    let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                    let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
                     ctor_type_cursor = self.ctx.inst(body, &[local]);
                 }
                 _ => {
@@ -771,7 +813,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             Const { name, levels, .. } if name == parent_ind_name => (name, levels),
             _ => return false,
         };
-        let ind_name_pos = st
+        let Some(ind_name_pos) = st
             .ind_consts
             .iter()
             .copied()
@@ -779,7 +821,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 Const { name, .. } => name == ind_name,
                 _ => panic!(),
             })
-            .unwrap();
+        else { return false };
         match self.ctx.read_expr(st.ind_consts[ind_name_pos]) {
             Const {levels, ..} => {
                 let (lhs, rhs) = (self.ctx.read_levels(appd_levels), self.ctx.read_levels(levels));
@@ -832,7 +874,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// the applied indices, and the index showing which inductive type from the block
     /// is being applied to.
     fn get_i_indices(&mut self, st: &InductiveCheckState<'t>, ind_ty_app: ExprPtr<'t>) -> (usize, Vec<ExprPtr<'t>>) {
-        let valid_app_idx = self.which_valid_ind_app(st, ind_ty_app).unwrap();
+        let valid_app_idx = self.which_valid_ind_app(st, ind_ty_app)
+            .unwrap_or_else(|| crate::tc::reject!("invalid inductive application in recursor generation"));
         let (_, mut ctor_args_wo_params) = self.ctx.unfold_apps_stack(ind_ty_app);
         // Compensate for stack-like unfold
         for _ in 0..st.local_params.len() {
@@ -871,7 +914,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     self.assert_def_eq(binder_type, local_type);
                     ctor_type_cursor = self.ctx.inst(body, &[local_param]);
                 }
-                _ => panic!(),
+                _ => crate::tc::reject!("constructor telescope is missing an inductive parameter"),
             }
         }
         // Non-param constructor args.
@@ -886,7 +929,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
             // Assert that there are no non-positive occurrences in the constructor.
             self.check_positivity1(st, binder_type);
-            let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+            let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
             ctor_type_cursor = self.ctx.inst(body, &[local]);
         }
         // The end of the constructor has to be of the form `parentIndConst params* indices*`
@@ -919,12 +962,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         loop {
             match self.ctx.read_expr(ctor_type_cursor) {
                 Pi { binder_name, binder_style, binder_type, body, .. } if rem_params != 0 => {
-                    let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                    let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
                     ctor_type_cursor = self.ctx.inst(body, &[local]);
                     rem_params -= 1;
                 }
                 Pi { binder_name, binder_style, binder_type, body, .. } => {
-                    let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+                    let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
                     ctor_type_cursor = self.ctx.inst(body, &[local]);
                     let binder_type_level = self.ensure_infers_as_sort(binder_type);
                     // If the binder type is NOT in sort 0, add it to the list
@@ -1061,7 +1104,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn is_rec_argument(&mut self, st: &InductiveCheckState<'t>, mut ctor_btype_cursor: ExprPtr<'t>) -> Option<usize> {
         ctor_btype_cursor = self.whnf(ctor_btype_cursor);
         if let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(ctor_btype_cursor) {
-            let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+            let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
             ctor_btype_cursor = self.ctx.inst(body, &[local]);
             self.is_rec_argument(st, ctor_btype_cursor)
         } else {
@@ -1072,7 +1115,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn handle_rec_args_aux(&mut self, mut rec_arg_cursor: ExprPtr<'t>) -> (ExprPtr<'t>, Vec<ExprPtr<'t>>) {
         let mut xs = Vec::new();
         while let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(rec_arg_cursor) {
-            let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+            let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
             rec_arg_cursor = self.ctx.inst(body, &[local]);
             rec_arg_cursor = self.whnf(rec_arg_cursor);
             xs.push(local)
@@ -1094,11 +1137,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 (Pi { body, .. }, local_param) => {
                     ctor_type_cursor = self.ctx.inst(body, &[local_param]);
                 }
-                _ => panic!(),
+                _ => crate::tc::reject!("constructor telescope is missing a recursor parameter"),
             }
         }
         while let Pi { binder_name, binder_style, binder_type, body, .. } = self.ctx.read_expr(ctor_type_cursor) {
-            let local = self.ctx.mk_unique(binder_name, binder_style, binder_type);
+            let local = self.mk_inductive_local(binder_name, binder_style, binder_type);
             ctor_type_cursor = self.ctx.inst(body, &[local]);
             all_args.push(local);
             if self.is_rec_argument(st, binder_type).is_some() {
@@ -1227,10 +1270,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             .copied()
             .collect();
         let comp_rhs = self.ctx.abstr_lambda_telescope(binders.as_slice(), comp_rhs);
-        let num_fields = self.ctx.pi_telescope_size(ctor.ty) as usize - st.local_params.len();
+        let num_fields = self.ctx.pi_telescope_size(ctor.ty).checked_sub(checked_arity(st.local_params.len()))
+            .unwrap_or_else(|| crate::tc::reject!("constructor has fewer binders than recursor parameters"));
         RecRule {
             ctor_name: ctor.name,
-            ctor_telescope_size_wo_params: u16::try_from(num_fields).unwrap(),
+            ctor_telescope_size_wo_params: num_fields,
             val: comp_rhs,
         }
     }
@@ -1292,22 +1336,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return Err(format!("missing recursor record for {:?}", self.ctx.debug_print(name)));
         };
         if !old.aux_data_ck(new) || old.rec_rules.len() != new.rec_rules.len()
-            || self.ctx.read_levels(old.info.uparams).len() != self.ctx.read_levels(new.info.uparams).len()
-            || !self.ctx.no_dupes_all_params(old.info.uparams)
+            || old.info.uparams != new.info.uparams
         {
             return Err(format!("derived recursor metadata differs for {:?}", self.ctx.debug_print(name)));
         }
-        // The independent checker's elimination universe may have a different binder name.
-        let old_ty = self.ctx.subst_expr_levels(old.info.ty, old.info.uparams, new.info.uparams);
-        self.check_derived_expr(name, "recursor type", old_ty, new.info.ty)?;
+        self.check_derived_expr(name, "recursor type", old.info.ty, new.info.ty)?;
         for (old_rule, new_rule) in old.rec_rules.iter().zip(new.rec_rules.iter()) {
             if old_rule.ctor_name != new_rule.ctor_name
                 || old_rule.ctor_telescope_size_wo_params != new_rule.ctor_telescope_size_wo_params
             {
                 return Err(format!("derived recursor rule metadata differs for {:?}", self.ctx.debug_print(name)));
             }
-            let old_rhs = self.ctx.subst_expr_levels(old_rule.val, old.info.uparams, new.info.uparams);
-            self.check_derived_expr(name, "recursor rule", old_rhs, new_rule.val)?;
+            self.check_derived_expr(name, "recursor rule", old_rule.val, new_rule.val)?;
         }
         Ok(())
     }
@@ -1349,9 +1389,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             },
             all_inductives: Arc::from(st.all_inductives_incl_specialized.iter().map(|x| x.name).collect::<Vec<_>>()),
             num_params: u16::try_from(st.local_params.len()).unwrap(),
-            num_indices: u16::try_from(local_indices.len()).unwrap(),
-            num_motives: u16::try_from(st.motives.len()).unwrap(),
-            num_minors: u16::try_from(flat_mapped_minors.len()).unwrap(),
+            num_indices: checked_arity(local_indices.len()),
+            num_motives: checked_arity(st.motives.len()),
+            num_minors: checked_arity(flat_mapped_minors.len()),
             rec_rules: Arc::from(rec_rules),
             is_k: st.k_target.unwrap(),
         };
@@ -1691,7 +1731,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         old_ctor: &ConstructorData<'t>,
     ) -> Result<(), String> {
         let name = old_ctor.info.name;
-        let new_ctor = self.env.get_constructor(&name).unwrap();
+        let new_ctor = self.env.get_constructor(&name)
+            .ok_or_else(|| format!("missing reconstructed constructor {:?}", self.ctx.debug_print(name)))?;
         if !old_ctor.aux_data_ck(new_ctor) {
             return Err(format!("derived constructor metadata differs for {:?}", self.ctx.debug_print(name)));
         }

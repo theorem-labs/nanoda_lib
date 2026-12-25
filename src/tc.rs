@@ -17,6 +17,19 @@ std::thread_local! {
 }
 
 struct DeclarationRejected(String);
+struct InvalidExport(String);
+
+pub(crate) fn invalid_export(message: std::fmt::Arguments<'_>) -> ! {
+    if REPORT_REJECTIONS.get() {
+        std::panic::resume_unwind(Box::new(InvalidExport(message.to_string())));
+    }
+    panic!("{message}");
+}
+
+struct CheckFailure<'a> {
+    name: NamePtr<'a>,
+    derived_error: Option<String>,
+}
 
 pub(crate) fn reject_declaration(message: std::fmt::Arguments<'_>) -> ! {
     if REPORT_REJECTIONS.get() {
@@ -191,15 +204,29 @@ impl<'p> ExportFile<'p> {
     /// Check all declarations and return the names of those rejected by the type checker.
     /// A panic or a failure to finish checking never returns a partial report.
     pub fn rejected_declarations(&self) -> Result<Vec<String>, String> {
-        let names = self.check_worker_declarations(true)?;
-        let mut names = self.with_ctx(|ctx| {
-            names.into_iter().map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>()
-        });
+        let mut failures = self.check_worker_declarations(true)?;
+        // The export orders each declaration after its dependencies, except for
+        // references within a mutual block. Judge failed blocks after their prerequisites.
+        failures.sort_unstable_by_key(|failure| self.declars.get_index_of(&failure.name));
+        let mut roots = crate::util::new_fx_hash_set();
+        for CheckFailure { name, derived_error } in failures {
+            if !roots.is_empty() && self.with_ctx(|ctx| ctx.reaches_rejection(name, &roots)) {
+                continue;
+            }
+            if let Some(reason) = derived_error {
+                return Err(self.with_ctx(|ctx| format!(
+                    "cannot reconstruct derived block {:?}: {reason}", ctx.debug_print(name),
+                )));
+            }
+            roots.insert(name);
+        }
+        let mut names = self.with_ctx(|ctx| roots.into_iter()
+            .map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>());
         names.sort_unstable();
         Ok(names)
     }
 
-    fn check_worker_declarations(&self, report_rejections: bool) -> Result<Vec<NamePtr<'p>>, String> {
+    fn check_worker_declarations(&self, report_rejections: bool) -> Result<Vec<CheckFailure<'p>>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let num_threads = self.config.num_threads.max(1);
         assert!(self.config.stack_size_bytes > 0, "stack_size_bytes must be greater than zero");
@@ -218,26 +245,24 @@ impl<'p> ExportFile<'p> {
                                 if !report_rejections {
                                     return self.check_exported_declar(declar, false);
                                 }
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                let derived = matches!(declar, Declar::Inductive(_) | Declar::Quot { .. });
+                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                                     self.check_exported_declar(declar, true)
-                                )) {
-                                    Ok(result) => result,
-                                    Err(payload) if payload.is::<DeclarationRejected>()
-                                        && matches!(declar, Declar::Inductive(_) | Declar::Quot { .. }) =>
-                                    {
-                                        let reason = &payload.downcast_ref::<DeclarationRejected>()
-                                            .expect("rejection payload").0;
-                                        Err(self.with_ctx(|ctx| format!(
-                                            "cannot reconstruct derived block {:?}: {reason}",
-                                            ctx.debug_print(declar.info().name),
-                                        )))
-                                    }
-                                    Err(payload) if payload.is::<DeclarationRejected>() => {
-                                        rejected.push(declar.info().name);
-                                        Ok(())
-                                    }
-                                    Err(payload) => std::panic::resume_unwind(payload),
-                                }
+                                ));
+                                let derived_error = match result {
+                                    Ok(Ok(())) => return Ok(()),
+                                    Ok(Err(reason)) if derived => Some(reason),
+                                    Ok(Err(reason)) => return Err(reason),
+                                    Err(payload) => match payload.downcast::<DeclarationRejected>() {
+                                        Ok(reason) => derived.then_some(reason.0),
+                                        Err(payload) => match payload.downcast::<InvalidExport>() {
+                                            Ok(error) => return Err(error.0),
+                                            Err(payload) => std::panic::resume_unwind(payload),
+                                        }
+                                    },
+                                };
+                                rejected.push(CheckFailure { name: declar.info().name, derived_error });
+                                Ok(())
                             };
                             if num_threads == 1 {
                                 self.declars.values().try_for_each(check)?;
@@ -251,7 +276,7 @@ impl<'p> ExportFile<'p> {
                                     }
                                 }
                             }
-                            Ok::<_, String>(rejected)
+                            Ok::<Vec<CheckFailure<'p>>, String>(rejected)
                         })
                         .unwrap_or_else(|e| {
                             panic!("failed to spawn checking thread {} with stack_size_bytes={}: {}", i, self.config.stack_size_bytes, e)
@@ -267,6 +292,55 @@ impl<'p> ExportFile<'p> {
             }
             Ok(rejected)
         })
+    }
+}
+
+impl<'t, 'p: 't> TcCtx<'t, 'p> {
+    fn reaches_rejection(&mut self, name: NamePtr<'t>, roots: &crate::util::FxHashSet<NamePtr<'t>>) -> bool {
+        let mut seen_names = crate::util::new_fx_hash_set();
+        let mut seen_exprs = crate::util::new_fx_hash_set();
+        let mut names = vec![name];
+        let mut exprs = Vec::new();
+        while let Some(name) = names.pop() {
+            if roots.contains(&name) {
+                return true;
+            }
+            if !seen_names.insert(name) {
+                continue;
+            }
+            let Some(decl) = self.export_file.declars.get(&name) else { continue };
+            exprs.push(decl.info().ty);
+            match decl {
+                Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } =>
+                    exprs.push(*val),
+                Declar::Inductive(info) => {
+                    names.extend(info.all_ind_names.iter().copied());
+                    names.extend(info.all_ctor_names.iter().copied());
+                }
+                Declar::Constructor(info) => names.push(info.inductive_name),
+                Declar::Recursor(info) => names.extend(info.all_inductives.iter().copied()),
+                Declar::Quot { .. } => names.push(self.str1("Eq")),
+                Declar::Axiom { .. } => {}
+            }
+            while let Some(expr) = exprs.pop() {
+                if !seen_exprs.insert(expr) {
+                    continue;
+                }
+                match self.read_expr(expr) {
+                    Const { name, .. } => names.push(name),
+                    App { fun, arg, .. } => exprs.extend([fun, arg]),
+                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } =>
+                        exprs.extend([binder_type, body]),
+                    Let { binder_type, val, body, .. } => exprs.extend([binder_type, val, body]),
+                    Proj { ty_name, structure, .. } => {
+                        names.push(ty_name);
+                        exprs.push(structure);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 }
 
@@ -315,11 +389,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
             self.ctx.subst_declar_info_levels(declar_info, c_uparams)
         } else {
-            if let Some(parent_declar_info) = self.declar_info {
-                panic!("infer_const: declaration {:?} depends on {:?} which was not found in the environment", self.ctx.debug_print(parent_declar_info.name), self.ctx.debug_print(c_name))
-            } else {
-                panic!("infer_const: declaration {:?} was not found in the environment", self.ctx.debug_print(c_name))
-            }
+            invalid_export(format_args!("constant {:?} was not found in the environment",
+                self.ctx.debug_print(c_name)));
         }
     }
 
@@ -1106,8 +1177,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub(crate) fn check_derived_expr(
         &mut self, name: NamePtr<'t>, field: &str, exported: ExprPtr<'t>, generated: ExprPtr<'t>,
     ) -> Result<(), String> {
-        self.tc_cache.clear();
-        if self.def_eq(exported, generated) {
+        if self.ctx.alpha_eq(exported, generated) {
             Ok(())
         } else {
             Err(format!("derived {field} differs for {:?}", self.ctx.debug_print(name)))

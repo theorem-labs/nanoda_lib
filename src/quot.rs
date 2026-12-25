@@ -64,59 +64,47 @@ macro_rules! pi_telescope {
 /// The `Quot` declarations rely on `Eq` being defined as it is in
 /// the prelude, so a prereq for checking the `Quot` declarations is asserting
 /// that a propery constructed `Eq` and `Eq.refl`
-pub fn check_eq<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Declar<'p>) {
-    use crate::expr::BinderStyle::*;
+fn check_eq<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Declar<'p>) -> Result<(), String> {
     let name = ctx.str1("Eq");
-    let cname = ctx.str2("Eq", "refl");
-    let alpha_name = ctx.str1("α");
-    let a_name = ctx.str1("a");
-    let prop = ctx.prop();
     let env = ctx.export_file.new_env(EnvLimit::ByName(declar.info().name));
-    match env.get_inductive(&name).cloned() {
-        // The `Eq` declaration offered up by the export file;
-        Some(InductiveData { info, num_params, all_ctor_names, .. }) => {
-            let eq_const = ctx.mk_const(name, info.uparams);
-            assert_eq!(ctx.read_levels(info.uparams).len(), 1);
-            assert_eq!(num_params, 2);
-            let uparam = match ctx.read_levels(info.uparams).as_ref() {
-                &[u] => ctx.mk_sort(u),
-                owise => panic!("Bad `Eq` type; inductive `Eq` is expected to have 1 uparam, found {}", owise.len()),
-            };
-            let alpha = ctx.mk_unique(alpha_name, Implicit, uparam);
-            let inner = arrow!(in ctx; alpha, alpha, prop);
-            let expected = pi_telescope!(in ctx; alpha, inner);
-            let mut tc = TypeChecker::new(ctx, &env, Some(info));
-            tc.assert_def_eq(info.ty, expected);
-            match all_ctor_names.as_ref() {
-                &[ctor_name] => {
-                    assert_eq!(cname, ctor_name);
-                    match env.get_constructor(&ctor_name) {
-                        Some(ConstructorData { info, .. }) => {
-                            let uparam_sort = match ctx.read_levels(info.uparams).as_ref() {
-                                &[uparam] => ctx.mk_sort(uparam),
-                                _ => panic!(),
-                            };
-                            let alpha = ctx.mk_unique(alpha_name, Implicit, uparam_sort);
-                            let a = ctx.mk_unique(a_name, Default, alpha);
-
-                            let app = app!(in ctx; eq_const, alpha, a, a);
-                            let expected = pi_telescope!(in ctx; alpha, a, app);
-                            let mut tc = TypeChecker::new(ctx, &env, Some(*info));
-                            tc.assert_def_eq(info.ty, expected);
-                        }
-                        None => panic!(
-                            "cannot add Quot; constructor `Eq.refl` was expected, but not found in the environment"
-                        ),
-                    }
-                }
-                owise => panic!(
-                    "cannot add Quot; `Eq` type improperly formed; expected one constructor, found {}",
-                    owise.len()
-                ),
-            }
-        }
-        None => panic!("cannot add Quot; improperly formed `Eq` type := {:?} ", ctx.debug_print(declar.info().name)),
+    let Some(InductiveData { info, num_params: 2, all_ctor_names, .. }) =
+        env.get_inductive(&name).cloned()
+    else {
+        return Err("cannot add Quot without the Eq inductive".into());
+    };
+    let &[ctor_name] = all_ctor_names.as_ref() else {
+        return Err("Eq must have one constructor".into());
+    };
+    let Some(ConstructorData { info: ctor, .. }) = env.get_constructor(&ctor_name) else {
+        return Err("missing Eq constructor".into());
+    };
+    let &[u] = ctx.read_levels(info.uparams).as_ref() else {
+        return Err("Eq must have one universe parameter".into());
+    };
+    let &[ctor_u] = ctx.read_levels(ctor.uparams).as_ref() else {
+        return Err("Eq constructor must have one universe parameter".into());
+    };
+    let alpha_name = ctx.str1("α");
+    let sort = ctx.mk_sort(u);
+    let prop = ctx.prop();
+    let alpha = ctx.mk_unique(alpha_name, Implicit, sort);
+    let inner = arrow!(in ctx; alpha, alpha, prop);
+    let expected_eq = pi_telescope!(in ctx; alpha, inner);
+    if !ctx.alpha_eq(info.ty, expected_eq) {
+        return Err("invalid Eq type".into());
     }
+    let sort = ctx.mk_sort(ctor_u);
+    let alpha = ctx.mk_unique(alpha_name, Implicit, sort);
+    let a_name = ctx.str1("a");
+    let a = ctx.mk_unique(a_name, Default, alpha);
+    let levels = ctx.alloc_levels_slice(&[ctor_u]);
+    let eq_const = ctx.mk_const(name, levels);
+    let result = app!(in ctx; eq_const, alpha, a, a);
+    let expected_ctor = pi_telescope!(in ctx; alpha, a, result);
+    if !ctx.alpha_eq(ctor.ty, expected_ctor) {
+        return Err("invalid Eq constructor type".into());
+    }
+    Ok(())
 }
 
 #[allow(non_snake_case)]
@@ -129,12 +117,18 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
     if ![quot_name, quot_mk_name, quot_lift_name, quot_ind_name].contains(&declar.info().name) {
         return Err(format!("invalid quotient declaration {:?}", ctx.debug_print(declar.info().name)));
     }
-    let declar_uparams = ctx.read_levels(declar.info().uparams);
-    let expected_num_uparams = if declar.info().name == quot_lift_name { 2 } else { 1 };
-    if declar_uparams.len() != expected_num_uparams || !ctx.no_dupes_all_params(declar.info().uparams) {
+    let u = ctx.str1("u");
+    let u_level = ctx.param(u);
+    let v = ctx.str1("v");
+    let v_level = ctx.param(v);
+    let expected_uparams = if declar.info().name == quot_lift_name {
+        ctx.alloc_levels_slice(&[u_level, v_level])
+    } else {
+        ctx.alloc_levels_slice(&[u_level])
+    };
+    if declar.info().uparams != expected_uparams {
         return Err(format!("invalid universe parameters for {:?}", ctx.debug_print(declar.info().name)));
     }
-    let u_level = declar_uparams[0];
 
     let env = ctx.export_file.new_env(EnvLimit::ByName(declar.info().name));
     let dependencies: &[NamePtr<'_>] = if declar.info().name == quot_name {
@@ -150,7 +144,7 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
         }
     }
     if declar.info().name == quot_name {
-        check_eq(ctx, declar);
+        check_eq(ctx, declar)?;
     }
 
     let prop = ctx.prop();
@@ -210,11 +204,10 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
         let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
         tc.check_derived_expr(declar.info().name, "quotient type", declar.info().ty, expected_quot_mk.info().ty)
     } else if declar.info().name == quot_lift_name {
-        let v_level = declar_uparams[1];
         let sort_v = ctx.mk_sort(v_level);
         let levels_v = ctx.alloc_levels_slice(&[v_level]);
         let levels_uv = declar.info().uparams;
-        check_eq(ctx, declar);
+        check_eq(ctx, declar)?;
         // local for `{B : Sort v}`
         let B = ctx.mk_unique(B_name, Implicit, sort_v);
 
