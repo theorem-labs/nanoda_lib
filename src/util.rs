@@ -7,7 +7,7 @@ use crate::tc::TypeChecker;
 use crate::unique_hasher::UniqueHasher;
 use indexmap::{IndexMap, IndexSet};
 use num_bigint::BigUint;
-use num_traits::{ identities::Zero };
+use num_traits::{One, Pow, Zero};
 use num_integer::Integer;
 use rustc_hash::FxHasher;
 use std::borrow::Cow;
@@ -161,12 +161,30 @@ pub(crate) fn nat_xor(x: &BigUint, y: &BigUint) -> BigUint {
     x ^ y
 }
 
+pub(crate) fn nat_pow(base: BigUint, exponent: &BigUint) -> Option<BigUint> {
+    if base.is_one() || exponent.is_zero() {
+        return Some(BigUint::ONE);
+    }
+    if base.is_zero() {
+        return Some(BigUint::ZERO);
+    }
+    let exponent = u64::try_from(exponent).ok()?;
+    base.bits().checked_mul(exponent)?;
+    Some(Pow::pow(base, exponent))
+}
+
 pub(crate) fn nat_shl(x: BigUint, y: BigUint) -> BigUint {
     if x.is_zero() {
         return x;
     } 
 
-    x.shl(u64::try_from(&y).expect("nat_shl: shift count exceeds u64::MAX"))
+    let Ok(shift) = u64::try_from(&y) else {
+        crate::tc::invalid_export(format_args!("natural left shift exceeds the supported range"));
+    };
+    if x.bits().checked_add(shift).is_none() {
+        crate::tc::invalid_export(format_args!("natural left shift result exceeds the supported range"));
+    }
+    x.shl(shift)
 }
 
 pub(crate) fn nat_shr(x: BigUint, y: BigUint) -> BigUint {
@@ -514,6 +532,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub fn mk_var(&mut self, dbj_idx: u16) -> ExprPtr<'t> {
+        if dbj_idx == u16::MAX {
+            crate::tc::reject!("bound variable index exceeds the supported range");
+        }
         let hash = hash64!(crate::expr::VAR_HASH, dbj_idx);
         self.alloc_expr(Expr::Var { dbj_idx, hash })
     }
@@ -624,7 +645,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         binder_type: ExprPtr<'t>,
     ) -> ExprPtr<'t> {
         let level = self.dbj_level_counter;
-        self.dbj_level_counter += 1;
+        self.dbj_level_counter = level.checked_add(1)
+            .unwrap_or_else(|| crate::tc::reject!("binder depth exceeds the supported range"));
         let id = FVarId::DbjLevel(level);
         let hash = hash64!(crate::expr::LOCAL_HASH, binder_name, binder_style, binder_type, id);
         self.alloc_expr(Expr::Local { binder_name, binder_style, binder_type, id, hash })
@@ -654,7 +676,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         binder_type: ExprPtr<'t>,
     ) -> ExprPtr<'t> {
         let unique_id = self.unique_counter;
-        self.unique_counter += 1;
+        self.unique_counter = unique_id.checked_add(1)
+            .unwrap_or_else(|| crate::tc::reject!("local identifier exceeds the supported range"));
         let id = FVarId::Unique(unique_id);
         let hash = hash64!(crate::expr::LOCAL_HASH, binder_name, binder_style, binder_type, id);
         self.alloc_expr(Expr::Local { binder_name, binder_style, binder_type, id, hash })
@@ -677,7 +700,9 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// when counting from the front of a sequence of length `m`, what is its position
     /// when counting from the back?"
     pub(crate) fn fvar_to_bvar(&mut self, num_open_binders: u16, dbj_level: u16) -> ExprPtr<'t> {
-        self.mk_var((num_open_binders - dbj_level) - 1)
+        let index = num_open_binders.checked_sub(dbj_level).and_then(|depth| depth.checked_sub(1))
+            .unwrap_or_else(|| crate::tc::reject!("binder level exceeds the enclosing scope"));
+        self.mk_var(index)
     }
 }
 

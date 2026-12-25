@@ -2,11 +2,10 @@ use crate::env::ReducibilityHint;
 use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRule, RecursorData};
 use crate::expr::Expr;
 use crate::util::{
-    nat_div, nat_mod, nat_sub, nat_gcd, nat_land, nat_lor, 
-    nat_xor, nat_shr, nat_shl, ExportFile, ExprPtr, LevelPtr, 
+    nat_div, nat_mod, nat_sub, nat_gcd, nat_land, nat_lor, nat_pow,
+    nat_xor, nat_shr, nat_shl, ExportFile, ExprPtr, LevelPtr,
     LevelsPtr, NamePtr, TcCache, TcCtx, StringPtr, SortedPair
 };
-use num_traits::pow::Pow;
 
 use DeltaResult::*;
 use Expr::*;
@@ -229,7 +228,9 @@ impl<'p> ExportFile<'p> {
     fn check_worker_declarations(&self, report_rejections: bool) -> Result<Vec<CheckFailure<'p>>, String> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let num_threads = self.config.num_threads.max(1);
-        assert!(self.config.stack_size_bytes > 0, "stack_size_bytes must be greater than zero");
+        if self.config.stack_size_bytes == 0 {
+            return Err("stack_size_bytes must be greater than zero".into());
+        }
         let task_num = AtomicUsize::new(0);
         std::thread::scope(|sco| {
             let mut handles = Vec::new();
@@ -278,9 +279,7 @@ impl<'p> ExportFile<'p> {
                             }
                             Ok::<Vec<CheckFailure<'p>>, String>(rejected)
                         })
-                        .unwrap_or_else(|e| {
-                            panic!("failed to spawn checking thread {} with stack_size_bytes={}: {}", i, self.config.stack_size_bytes, e)
-                        }),
+                        .map_err(|error| format!("could not spawn checker worker {i}: {error}"))?,
                 )
             }
             let mut rejected = Vec::new();
@@ -415,13 +414,13 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // Name = `Point.mk`
         let ctor_name0 = all_ctor_names.get(0).copied()?;
         // Ctor data for `Point.mk`
-        let ConstructorData { num_params, num_fields, .. } = self.env.get_constructor(&ctor_name0).unwrap();
+        let ConstructorData { num_params, num_fields, .. } = self.env.get_constructor(&ctor_name0)?;
         // Const { name := Point.mk, levels := .. }
         let mut out = self.ctx.mk_const(ctor_name0, c_levels);
         // apply the params taken from the inferred type
         // `Point.mk (A : Type) (B : Type)`
-        for i in 0..((*num_params) as usize) {
-            out = self.ctx.mk_app(out, args[i])
+        for &arg in args.get(..usize::from(*num_params))? {
+            out = self.ctx.mk_app(out, arg)
         }
         // for (a : A) and (b : B),
         // `Proj {idx := 0, struct := e}`
@@ -475,8 +474,15 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn try_eta_struct_aux(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> Option<bool> {
         let (_, name, _, args) = self.ctx.unfold_const_apps(y)?;
         let ConstructorData { inductive_name, num_params, num_fields, .. } = self.env.get_constructor(&name)?;
-        if args.len() == (*num_params + *num_fields) as usize && self.env.can_be_struct(inductive_name) {
-            let (x_type, y_type) = (self.infer(x, InferOnly), self.infer(y, InferOnly));
+        if args.len() == usize::from(*num_params) + usize::from(*num_fields) && self.env.can_be_struct(inductive_name) {
+            let y_type = self.infer_then_whnf(y, InferOnly);
+            // Eta uses the constructor's result as its type. A malformed
+            // signature can return the constructor itself and recurse here.
+            let (_, owner, _, _) = self.ctx.unfold_const_apps(y_type)?;
+            if owner != *inductive_name {
+                return None;
+            }
+            let x_type = self.infer(x, InferOnly);
             if self.def_eq(x_type, y_type) {
                 for i in (*num_params as usize)..args.len() {
                     let proj = self.ctx.mk_proj(*inductive_name, i - *num_params as usize, x);
@@ -521,7 +527,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let x_ty = self.infer_then_whnf(x, InferOnly);
         let (_, name, _levels, _) = self.ctx.unfold_const_apps(x_ty)?;
         let InductiveData { all_ctor_names, .. } = self.env.get_structure(&name, false)?;
-        let ctor_name = &all_ctor_names[0];
+        let ctor_name = all_ctor_names.first()?;
         let ctor = self.env.get_constructor(ctor_name)?;
         if ctor.num_fields != 0 {
             return None
@@ -540,7 +546,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             Add => self.ctx.mk_nat_lit_quick(arg1 + arg2),
             Sub => self.ctx.mk_nat_lit_quick(nat_sub(arg1, arg2)),
             Mul => self.ctx.mk_nat_lit_quick(arg1 * arg2),
-            Pow => self.ctx.mk_nat_lit_quick(arg1.pow(arg2)),
+            Pow => {
+                let result = nat_pow(arg1, &arg2).unwrap_or_else(||
+                    invalid_export(format_args!("natural power result exceeds the supported range")));
+                self.ctx.mk_nat_lit_quick(result)
+            }
             Div => self.ctx.mk_nat_lit_quick(nat_div(arg1, arg2)),
             Mod => self.ctx.mk_nat_lit_quick(nat_mod(arg1, arg2)),
             Gcd => self.ctx.mk_nat_lit_quick(nat_gcd(&arg1, &arg2)),
@@ -633,7 +643,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if *inductive_name != ty_name {
             return None
         }
-        let i = (*num_params as usize) + idx;
+        let i = usize::from(*num_params).checked_add(idx)?;
         args.get(i).copied()
     }
 
@@ -656,7 +666,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if inductive_info.name != ty_name {
             reject!("Invalid projection: {:?} != {:?}", self.ctx.debug_print(inductive_info.name), self.ctx.debug_print(ty_name));
         }
-        let ConstructorData { info: ctor_info, .. } = self.env.get_constructor(&all_ctor_names[0]).unwrap();
+        let Some(ConstructorData { info: ctor_info, num_fields, .. }) = all_ctor_names.first()
+            .and_then(|name| self.env.get_constructor(name)) else {
+            invalid_export(format_args!("missing constructor for projected structure"));
+        };
+        require!(idx < usize::from(*num_fields), "projection field is outside the constructor telescope");
         require!(struct_ty_args.len() >= *num_params as usize);
         let mut ctor_ty = self.ctx.subst_declar_info_levels(*ctor_info, struct_ty_levels);
         for i in 0..(*num_params) {
@@ -665,7 +679,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 Pi { body, .. } => {
                     ctor_ty = self.ctx.inst(body, &[struct_ty_args[i as usize]]);
                 }
-                _ => panic!("Ran out of param telescope"),
+                _ => reject!("Projection constructor is missing its parameter telescope"),
             }
         }
         for i in 0..idx {
@@ -716,14 +730,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             Let { binder_name, binder_type, val, body, .. } => self.infer_let(binder_name, binder_type, val, body, flag),
             Const { name, levels, .. } => self.infer_const(name, levels, flag),
             Proj { ty_name, idx, structure, .. } => self.infer_proj(ty_name, idx, structure, flag),
-            NatLit { .. } => {
-                assert!(self.ctx.export_file.config.nat_extension);
-                self.ctx.nat_type().unwrap()
-            }
-            StringLit { .. } => {
-                assert!(self.ctx.export_file.config.string_extension);
-                self.ctx.string_type().unwrap()
-            }
+            NatLit { .. } => self.ctx.nat_type().unwrap_or_else(||
+                invalid_export(format_args!("natural literal requires Nat"))),
+            StringLit { .. } => self.ctx.string_type().unwrap_or_else(||
+                invalid_export(format_args!("string literal requires String"))),
         };
         match flag {
             InferFlag::InferOnly => {
@@ -996,7 +1006,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     (false, e)
                 },
             Sort { level, .. } => {
-                debug_assert!(args.is_empty());
+                require!(args.is_empty(), "sort applied as a function");
                 let level = self.ctx.simplify(level);
                 (false, self.ctx.mk_sort(level))
             }
@@ -1027,9 +1037,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 } else {
                     (false, e)
                 },
-            Var { .. } => panic!("Loose bvars are not allowed"),
+            Var { .. } => reject!("Loose bound variable in reduction"),
             Pi { .. } => {
-                debug_assert!(args.is_empty());
+                require!(args.is_empty(), "function type applied as a function");
                 (false, e_fun)
             }
             App { .. } => panic!(),
@@ -1250,7 +1260,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn mk_nullary_ctor(&mut self, e: ExprPtr<'t>, num_params: usize) -> Option<ExprPtr<'t>> {
         let (_fun, name, levels, args) = self.ctx.unfold_const_apps(e)?;
         let InductiveData { all_ctor_names, .. } = self.env.get_inductive(&name)?;
-        let ctor_name = all_ctor_names[0];
+        let ctor_name = *all_ctor_names.first()?;
         let new_const = self.ctx.mk_const(ctor_name, levels);
         let args = args.into_iter().take(num_params);
         Some(self.ctx.foldl_apps(new_const, args))
@@ -1326,7 +1336,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             NatLit { ptr, .. } => self.ctx.nat_lit_to_constructor(ptr).unwrap_or(major),
             StringLit { ptr, .. } => self.str_lit_to_ctor_reducing(ptr).unwrap_or(major),
             _ => {
-                let ind_rec_name_prefix = self.ctx.get_major_induct(rec).unwrap();
+                let ind_rec_name_prefix = self.ctx.get_major_induct(rec)?;
                 self.iota_try_eta_struct(ind_rec_name_prefix, major)
             }
         };
@@ -1337,10 +1347,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // equal to the number of parameters in the recursor when we have
         // nested inductive types.
         let num_extra_params_to_major =
-            major_ctor_args.len().checked_sub(rec_rule.ctor_telescope_size_wo_params as usize).unwrap();
+            major_ctor_args.len().checked_sub(usize::from(rec_rule.ctor_telescope_size_wo_params))?;
         let major_ctor_args_wo_params = major_ctor_args.into_iter().skip(num_extra_params_to_major).collect::<Vec<_>>();
         let r = self.ctx.subst_expr_levels(rec_rule.val, info.uparams, const_levels);
-        let r = self.ctx.foldl_apps(r, args.iter().copied().take((num_params + num_motives + num_minors) as usize));
+        let minor_end = usize::from(*num_params) + usize::from(*num_motives) + usize::from(*num_minors);
+        let r = self.ctx.foldl_apps(r, args.iter().copied().take(minor_end));
         let r = self.ctx.foldl_apps(r, major_ctor_args_wo_params.into_iter());
         Some(self.ctx.foldl_apps(r, args.iter().skip(rec.major_idx() + 1).copied()))
     }
@@ -1358,18 +1369,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         } else {
             return None
         };
-        {
-            let (qmk_const, qmk_args) = self.ctx.unfold_apps(qmk);
-            match self.ctx.read_expr(qmk_const) {
-                Const { name, .. } if name == self.ctx.export_file.name_cache.quot_mk? && qmk_args.len() == 3 => (),
-                _ => return None,
-            };
+        let (head, ctor_args) = self.ctx.unfold_apps(qmk);
+        let Const { name, .. } = self.ctx.read_expr(head) else { return None };
+        if Some(name) != self.ctx.export_file.name_cache.quot_mk {
+            return None;
         }
+        let [_, _, value] = ctor_args.as_slice() else { return None };
         let f = args.get(3).copied()?;
-        let appd = match self.ctx.read_expr(qmk) {
-            App { arg, .. } => self.ctx.mk_app(f, arg),
-            _ => panic!("Quot iota"),
-        };
+        let appd = self.ctx.mk_app(f, *value);
         Some(self.ctx.foldl_apps(appd, args.iter().copied().skip(rest_idx)))
     }
 
@@ -1388,7 +1395,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// For an expression already known to be an applied definition, unfold
     /// the definition and perform cheap reduction on the unfolded result.
     fn delta(&mut self, e: ExprPtr<'t>) -> ExprPtr<'t> {
-        let unfolded = self.unfold_def(e).unwrap();
+        let unfolded = self.unfold_def(e)
+            .unwrap_or_else(|| reject!("universe argument count differs from the unfolded declaration"));
         self.whnf_no_unfolding_cheap_proj(unfolded)
     }
 
@@ -1586,7 +1594,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ty = self.infer_then_whnf(e, InferOnly);
         match self.ctx.read_expr(ty) {
             Sort { level, .. } => (self.ctx.is_zero(level), ty),
-            _ => panic!("expected a sort")
+            _ => reject!("expected a sort"),
         }
     }
 
@@ -1594,7 +1602,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ty = self.infer_then_whnf(e, InferOnly);
         match self.ctx.read_expr(ty) {
             Sort { level, .. } => (self.ctx.may_be_prop(level), ty),
-            _ => panic!("expected a sort")
+            _ => reject!("expected a sort"),
         }
     }
 

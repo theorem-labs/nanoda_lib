@@ -153,7 +153,8 @@ pub struct RecursorData<'a> {
 impl<'a> RecursorData<'a> {
     /// Compute the index in the recursor's type (in the telescope) where the major premise is located. 
     pub fn major_idx(&self) -> usize {
-        (self.num_params + self.num_motives + self.num_minors + self.num_indices) as usize
+        usize::from(self.num_params) + usize::from(self.num_motives)
+            + usize::from(self.num_minors) + usize::from(self.num_indices)
     }
     
     pub fn aux_data_ck(&self, other: &Self) -> bool {

@@ -580,8 +580,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
         if recs.len() != types.len() + usize::from(root.num_nested) {
             return Err(error("missing or extra recursors".to_owned()));
         }
-        let base_recursors = types.iter().map(|ty| self.get_name_ptr(ty.name))
-            .collect::<Result<FxHashSet<_>, _>>()?;
+        let base_recursors = types.iter().map(|ty| Ok((self.get_name_ptr(ty.name)?, ty)))
+            .collect::<Result<FxHashMap<_, _>, String>>()?;
         let root_name = self.get_name_ptr(root.name)?;
 
         let mut member_names = new_fx_hash_set();
@@ -633,17 +633,61 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 return Err(error("invalid recursor name".to_owned()));
             };
             let suffix = self.dag.strings[suffix.idx()].as_ref();
-            let base = suffix == "rec" && base_recursors.contains(&prefix);
+            let base = if suffix == "rec" { base_recursors.get(&prefix) } else { None };
             let nested = prefix == root_name && suffix.strip_prefix("rec_")
                 .and_then(|index| index.parse::<u16>().ok().filter(|i| i.to_string() == index))
                 .is_some_and(|i| i != 0 && i <= root.num_nested);
-            if !base && !nested {
+            let mut expected = if let Some(ty) = base {
+                ty.ctors.iter().map(|&idx| self.get_name_ptr(idx)).collect::<Result<FxHashSet<_>, _>>()?
+            } else if nested {
+                let owner = self.recursor_major_type(rec)?
+                    .ok_or_else(|| error("invalid auxiliary recursor major premise".into()))?;
+                if base_recursors.contains_key(&owner) {
+                    return Err(error("auxiliary recursor must name an earlier container".into()));
+                }
+                let Some(Declar::Inductive(ind)) = self.declars.get(&owner) else {
+                    return Err(error(format!("missing recursor container {}", self.name_to_string(owner))));
+                };
+                for name in &*ind.all_ctor_names {
+                    if !matches!(self.declars.get(name), Some(Declar::Constructor(ctor)) if ctor.inductive_name == owner) {
+                        return Err(error(format!("invalid container constructor {}", self.name_to_string(*name))));
+                    }
+                }
+                ind.all_ctor_names.iter().copied().collect()
+            } else {
                 return Err(error(format!("unexpected recursor {}", self.name_to_string(name))));
+            };
+            for rule in &rec.rules {
+                let ctor = self.get_name_ptr(rule.ctor)?;
+                if !expected.remove(&ctor) {
+                    return Err(error(format!("invalid rule constructor {} for {}", self.name_to_string(ctor),
+                                             self.name_to_string(name))));
+                }
             }
-            // Rule constructors may belong to earlier container types for a
-            // nested inductive. Reconstruction validates those associations.
+            if !expected.is_empty() {
+                return Err(error(format!("missing recursor rules for {}", self.name_to_string(name))));
+            }
         }
         Ok(())
+    }
+
+    fn recursor_major_type(&self, rec: &Recursor) -> Result<Option<NamePtr<'a>>, String> {
+        let index = usize::from(rec.num_params) + usize::from(rec.num_motives)
+            + usize::from(rec.num_minors) + usize::from(rec.num_indices);
+        let mut ty = self.get_expr_ptr(rec.ty)?;
+        for _ in 0..index {
+            let Expr::Pi { body, .. } = self.dag.exprs[ty.idx()] else { return Ok(None) };
+            ty = body;
+        }
+        let Expr::Pi { binder_type, .. } = self.dag.exprs[ty.idx()] else { return Ok(None) };
+        let mut head = binder_type;
+        while let Expr::App { fun, .. } = self.dag.exprs[head.idx()] {
+            head = fun;
+        }
+        match self.dag.exprs[head.idx()] {
+            Expr::Const { name, .. } => Ok(Some(name)),
+            _ => Ok(None),
+        }
     }
 
     fn get_expr_ptr(&self, idx: u32) -> Result<ExprPtr<'a>, String> {
