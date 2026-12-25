@@ -48,7 +48,8 @@ pub struct Parser<'a, R: BufRead> {
     /// Tracks axiom names that were found in the export file, but not white-listed,
     /// for use when `unpermitted_axiom_hard_error: false`
     skipped: Vec<String>,
-    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>
+    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>,
+    derived_metadata_mismatches: FxHashMap<NamePtr<'a>, &'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -443,7 +444,7 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         return Err("Export contains no declarations".into());
     }
     let prerequisites = Prerequisites::new(&parser.dag);
-    let dependencies = parser.declaration_dependencies(&prerequisites)?;
+    let plan = parser.installation_plan(&prerequisites)?;
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -500,9 +501,18 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
         prerequisites,
-        dependencies,
+        plan,
+        derived_metadata_mismatches: parser.derived_metadata_mismatches,
     };
     Ok((export_file, parser.skipped))
+}
+
+pub(crate) struct InstallationPlan {
+    pub(crate) members: Vec<Vec<usize>>,
+    pub(crate) owners: Vec<usize>,
+    pub(crate) dependencies: Vec<Vec<usize>>,
+    pub(crate) dependents: Vec<Vec<usize>>,
+    pub(crate) order: Vec<usize>,
 }
 
 struct DependencyWalk<'a, 'table> {
@@ -523,7 +533,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
             notations: new_fx_hash_map(),
             config,
             skipped: Vec::new(),
-            mutual_block_sizes: new_fx_hash_map()
+            mutual_block_sizes: new_fx_hash_map(),
+            derived_metadata_mismatches: new_fx_hash_map(),
         }
     }
     
@@ -532,9 +543,39 @@ impl<'a, R: BufRead> Parser<'a, R> {
             self.config.permitted_axioms.as_ref().map(|v| v.contains(&self.name_to_string(n))).unwrap_or(false)
     }
 
-    fn declaration_dependencies(&self, prerequisites: &Prerequisites<'a>) -> Result<Vec<Vec<usize>>, String> {
-        let mut graph = vec![Vec::new(); self.declars.len()];
-        let mut owners = (0..self.declars.len()).collect::<Vec<_>>();
+    fn installation_plan(&self, prerequisites: &Prerequisites<'a>) -> Result<InstallationPlan, String> {
+        let quotient = self.declars.iter().enumerate().filter_map(|(index, (_, declaration))|
+            matches!(declaration, Declar::Quot { .. }).then_some(index)).collect::<Vec<_>>();
+        if !quotient.is_empty() {
+            let expected = ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"];
+            if quotient.len() != expected.len() || !quotient.iter().zip(expected).all(|(&index, name)|
+                self.name_to_string(*self.declars.get_index(index).unwrap().0) == name)
+            {
+                return Err("invalid export dependency: incomplete or misordered quotient installation unit".into());
+            }
+        }
+        let mut members = Vec::new();
+        let mut owners = vec![usize::MAX; self.declars.len()];
+        for (index, (_, declaration)) in self.declars.iter().enumerate() {
+            if owners[index] != usize::MAX {
+                continue;
+            }
+            let unit: Vec<usize> = match declaration {
+                Declar::Quot { .. } => quotient.clone(),
+                Declar::Inductive(ind) => {
+                    let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
+                        .ok_or("missing inductive block")?;
+                    (start..start + size).collect()
+                }
+                Declar::Constructor(_) | Declar::Recursor(_) => return Err("orphaned inductive member".into()),
+                _ => vec![index],
+            };
+            for &member in &unit {
+                owners[member] = members.len();
+            }
+            members.push(unit);
+        }
+        let mut graph = vec![Vec::new(); members.len()];
         let mut walk = DependencyWalk {
             prerequisites,
             seen_in: vec![0; self.dag.exprs.len()],
@@ -552,18 +593,22 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         continue;
                     }
                     let end = start + size;
-                    owners[start..end].fill(start);
                     let ctor_start = start + ind.all_ind_names.len();
                     let rec_start = end - ind.all_ind_names.len() - ind.num_nested;
+                    let owner = owners[index];
                     let members = self.declars.values().skip(start).take(size);
                     for member in members.clone() {
-                        let limit = match member {
-                            Declar::Inductive(_) => start,
-                            Declar::Constructor(_) => ctor_start,
-                            Declar::Recursor(_) => rec_start,
+                        let (limit, kernel_input) = match member {
+                            Declar::Inductive(_) => (start, true),
+                            Declar::Constructor(_) => (ctor_start, true),
+                            Declar::Recursor(_) => (rec_start, false),
                             _ => return Err("unexpected declaration in an inductive block".into()),
                         };
                         self.collect_dependency_terms(member.info().name, limit, [member.info().ty], &mut walk)?;
+                        if kernel_input {
+                            graph[owner].extend(walk.dependencies.iter().copied().map(|dep| owners[dep]).filter(|&dep| dep != owner));
+                        }
+                        walk.dependencies.clear();
                     }
                     for member in members {
                         if let Declar::Recursor(rec) = member {
@@ -573,15 +618,20 @@ impl<'a, R: BufRead> Parser<'a, R> {
                             self.collect_dependency_terms(rec.info.name, end, rec.rec_rules.iter().map(|rule| rule.val), &mut walk)?;
                         }
                     }
+                    // Recursor signatures and rules are outputs, not installation inputs.
+                    walk.dependencies.clear();
                 }
                 Declar::Constructor(_) | Declar::Recursor(_) => continue,
+                Declar::Quot { info } => {
+                    self.collect_dependency_terms(info.name, index, [info.ty], &mut walk)?;
+                    // The quotient family is installed from the fixed prerequisites.
+                    walk.dependencies.clear();
+                    for requirement in prerequisites.for_quot(info.name) {
+                        self.record_prerequisite(info.name, index, *requirement, &mut walk)?;
+                    }
+                }
                 _ => {
                     let info = declaration.info();
-                    if matches!(declaration, Declar::Quot { .. }) {
-                        for requirement in prerequisites.for_quot(info.name) {
-                            self.record_prerequisite(info.name, index, *requirement, &mut walk)?;
-                        }
-                    }
                     let value = match declaration {
                         Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } => Some(*val),
                         _ => None,
@@ -589,12 +639,38 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     self.collect_dependency_terms(info.name, index, std::iter::once(info.ty).chain(value), &mut walk)?;
                 }
             }
-            let edges = &mut graph[index];
-            edges.extend(walk.dependencies.drain(..).map(|dep| owners[dep]).filter(|&dep| dep != index));
+            let owner = owners[index];
+            graph[owner].extend(walk.dependencies.drain(..).map(|dep| owners[dep]).filter(|&dep| dep != owner));
+        }
+
+        let mut dependents = vec![Vec::new(); graph.len()];
+        let mut remaining = Vec::with_capacity(graph.len());
+        let mut order = Vec::new();
+        for (unit, edges) in graph.iter_mut().enumerate() {
             edges.sort_unstable();
             edges.dedup();
+            remaining.push(edges.len());
+            if edges.is_empty() {
+                order.push(unit);
+            }
+            for &dependency in edges.iter() {
+                dependents[dependency].push(unit);
+            }
         }
-        Ok(graph)
+        let mut next = 0;
+        while let Some(&unit) = order.get(next) {
+            for &dependent in &dependents[unit] {
+                remaining[dependent] -= 1;
+                if remaining[dependent] == 0 {
+                    order.push(dependent);
+                }
+            }
+            next += 1;
+        }
+        if order.len() != graph.len() {
+            return Err("invalid export dependency: cycle between installation units".into());
+        }
+        Ok(InstallationPlan { members, owners, dependencies: graph, dependents, order })
     }
 
     fn collect_dependency_terms(
@@ -730,15 +806,12 @@ impl<'a, R: BufRead> Parser<'a, R> {
             if !type_order.contains(&ctor.induct) {
                 return Err(error(format!("constructor {} must belong to an inductive in the same block", ctor.name)))
             }
-            if ctor.is_unsafe {
-                return Err(error(format!("invalid metadata for constructor {}", ctor.name)));
-            }
             ctors_by_type.entry(ctor.induct).or_insert_with(new_fx_hash_set).insert(ctor.name);
         }
 
         let empty = new_fx_hash_set();
         for ty in types {
-            if ty.is_unsafe || ty.all != type_order {
+            if ty.all != type_order {
                 return Err(error(format!("invalid metadata for inductive type {}", ty.name)));
             }
             let expected_ctors = ctors_by_type.get(&ty.name).unwrap_or(&empty);
@@ -751,7 +824,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
 
         let mut auxiliary_owners = new_fx_hash_set();
         for rec in recs {
-            if rec.is_unsafe || rec.all != type_order {
+            if rec.all != type_order {
                 return Err(error(format!("invalid metadata for recursor {}", rec.name)))
             }
             let name = self.get_name_ptr(rec.name)?;
@@ -1211,7 +1284,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     QuotKind::Ind => "Quot.ind",
                 };
                 if self.name_to_string(name) != expected {
-                    return Err(format!("Invalid name or kind for quotient declaration {expected}").into());
+                    self.derived_metadata_mismatches.insert(name, "quotient kind differs");
                 }
                 let ty = self.get_expr_ptr(ty)?;
                 let uparams = self.get_uparams_ptr(&uparams)?;
@@ -1225,8 +1298,11 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 self.check_inductive_block(&ind_vals, &ctor_vals, &rec_vals)?;
                 let block_start = self.declars.len();
                 let block_size = ind_vals.len() + ctor_vals.len() + rec_vals.len();
-                for IndInfo {name, ty, uparams, all, ctors, is_rec, is_reflexive, num_nested, num_params, num_indices, ..} in ind_vals {
+                for IndInfo {name, ty, uparams, all, ctors, is_rec, is_reflexive, num_nested, num_params, num_indices, is_unsafe} in ind_vals {
                     let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "inductive safety flag differs");
+                    }
                     self.mutual_block_sizes.insert(name, (block_start, block_size));
                     let uparams = self.get_uparams_ptr(&uparams)?;
                     let ty = self.get_expr_ptr(ty)?;
@@ -1246,8 +1322,11 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         return Err("Duplicate inductive declaration".into());
                     }
                 }
-                for Constructor {name, uparams, ty, induct, cidx, num_params, num_fields, ..} in ctor_vals {
+                for Constructor {name, uparams, ty, induct, cidx, num_params, num_fields, is_unsafe} in ctor_vals {
                     let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "constructor safety flag differs");
+                    }
                     let ty = self.get_expr_ptr(ty)?;
                     let uparams = self.get_uparams_ptr(&uparams)?;
                     let info = DeclarInfo { name, ty, uparams };
@@ -1264,8 +1343,11 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         return Err("Duplicate constructor declaration".into());
                     }
                 }
-                for Recursor {name, uparams, ty, rules, num_params, num_indices, num_motives, num_minors, k, all, ..} in rec_vals {
+                for Recursor {name, uparams, ty, rules, num_params, num_indices, num_motives, num_minors, k, all, is_unsafe} in rec_vals {
                     let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "recursor safety flag differs");
+                    }
                     let ty = self.get_expr_ptr(ty)?;
                     let uparams = self.get_uparams_ptr(&uparams)?;
                     let info = DeclarInfo { name, ty, uparams };

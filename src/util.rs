@@ -252,7 +252,8 @@ pub struct ExportFile<'p> {
     pub mutual_block_sizes: FxHashMap<NamePtr<'p>, (usize, usize)>,
     pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>,
     pub(crate) prerequisites: crate::prerequisites::Prerequisites<'p>,
-    pub(crate) dependencies: Vec<Vec<usize>>,
+    pub(crate) plan: crate::parser::InstallationPlan,
+    pub(crate) derived_metadata_mismatches: FxHashMap<NamePtr<'p>, &'static str>,
 }
 
 pub(crate) struct VerifiedDerived<'a> {

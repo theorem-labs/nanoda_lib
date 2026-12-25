@@ -1,6 +1,7 @@
 use crate::env::{Declar, DeclarMap, Env, EnvLimit};
 use crate::tc::{capture_check, CheckError, InferFlag, TypeChecker};
 use crate::util::{new_fx_index_map, ExportFile, LeanDag, NamePtr, TcCtx, VerifiedDerived};
+use std::sync::{Condvar, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -10,11 +11,85 @@ enum Verdict {
     Blocked,
 }
 
+struct QueueState {
+    verdicts: Vec<Verdict>,
+    ready: Vec<usize>,
+    waiting_for: Vec<usize>,
+    blocked: Vec<bool>,
+    remaining: usize,
+    stopped: bool,
+}
+
+impl QueueState {
+    fn pop(&mut self) -> Option<(usize, bool)> {
+        if self.stopped {
+            return None;
+        }
+        self.ready.pop().map(|unit| (unit, self.blocked[unit]))
+    }
+
+    fn complete(&mut self, unit: usize, verdict: Verdict, dependents: &[usize]) {
+        self.verdicts[unit] = verdict;
+        self.remaining -= 1;
+        for &dependent in dependents {
+            if self.verdicts[dependent] == Verdict::Pending {
+                self.blocked[dependent] |= verdict != Verdict::Accepted;
+                self.waiting_for[dependent] -= 1;
+                if self.waiting_for[dependent] == 0 {
+                    self.ready.push(dependent);
+                }
+            }
+        }
+    }
+}
+
+struct ReadyQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+}
+
+impl ReadyQueue {
+    fn take(&self) -> Option<(usize, bool)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(work) = state.pop() {
+                return Some(work);
+            }
+            if state.stopped || state.remaining == 0 {
+                return None;
+            }
+            state = self.wake.wait(state).unwrap();
+        }
+    }
+
+    fn complete(&self, unit: usize, verdict: Verdict, dependents: &[usize]) -> Option<(usize, bool)> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped {
+            return None;
+        }
+        state.complete(unit, verdict, dependents);
+        // Keep a ready successor on this worker when possible. A lone chain does not
+        // need to wake the rest of the pool on every dependency handoff.
+        let next = state.pop();
+        if state.remaining == 0 || state.ready.len() > 1 {
+            self.wake.notify_all();
+        } else if state.ready.len() == 1 {
+            self.wake.notify_one();
+        }
+        next
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stopped = true;
+        self.wake.notify_all();
+    }
+}
+
 impl<'p> ExportFile<'p> {
     pub fn check_declar(&self, declaration: &Declar<'p>) {
         let name = declaration.info().name;
         let index = self.declars.get_index_of(&name).expect("declaration belongs to the export");
-        self.check_declarations(1, false, Some(index)).unwrap_or_else(|error| panic!("{error}"));
+        self.check_declarations(1, false, Some(self.plan.owners[index])).unwrap_or_else(|error| panic!("{error}"));
     }
 
     pub fn check_all_declars_serial(&self) {
@@ -35,20 +110,15 @@ impl<'p> ExportFile<'p> {
         Ok(names)
     }
 
-    fn work_unit(&self, index: usize, declaration: &Declar<'p>) -> bool {
-        match declaration {
-            Declar::Constructor(_) | Declar::Recursor(_) => false,
-            Declar::Inductive(ind) => self.mutual_block_sizes.get(&ind.info.name)
-                .is_some_and(|&(start, _)| start == index),
-            _ => true,
-        }
+    fn leader(&self, unit: usize) -> &Declar<'p> {
+        self.declars.get_index(self.plan.members[unit][0]).unwrap().1
     }
 
-    fn prerequisite_verdict(&self, index: usize, verdicts: &[Verdict]) -> Result<Verdict, String> {
+    fn prerequisite_verdict(&self, unit: usize, verdicts: &[Verdict]) -> Result<Verdict, String> {
         let mut result = Verdict::Accepted;
-        for &dependency in &self.dependencies[index] {
+        for &dependency in &self.plan.dependencies[unit] {
             match verdicts[dependency] {
-                Verdict::Pending => return Err("declaration scheduled before its prerequisites".into()),
+                Verdict::Pending => return Err("installation unit scheduled before its prerequisites".into()),
                 Verdict::Blocked | Verdict::Rejected => result = Verdict::Blocked,
                 Verdict::Accepted => (),
             }
@@ -56,67 +126,77 @@ impl<'p> ExportFile<'p> {
         Ok(result)
     }
 
-    /// Every derived block and its earlier prerequisites run before the remaining ordinary work.
-    /// A block is reconstructed only after those prerequisites have accepted verdicts.
+    /// Verify derived installation units and their predecessors before sharing the arena.
     fn check_scheduled(&self, workers: usize, report: bool, only: Option<usize>) -> Result<Vec<NamePtr<'p>>, String> {
-        let mut preflight = vec![false; self.declars.len()];
-        if let Some(index) = only {
-            preflight[index] = true;
+        let mut preflight = vec![false; self.plan.members.len()];
+        if let Some(unit) = only {
+            preflight[unit] = true;
         }
-        for (index, (_, declaration)) in self.declars.iter().enumerate().rev() {
-            if declaration.is_derived() && self.work_unit(index, declaration) {
-                preflight[index] = true;
+        for &unit in self.plan.order.iter().rev() {
+            if self.leader(unit).is_derived() {
+                preflight[unit] = true;
             }
-            if preflight[index] {
-                for &dependency in &self.dependencies[index] {
+            if preflight[unit] {
+                for &dependency in &self.plan.dependencies[unit] {
                     preflight[dependency] = true;
                 }
             }
         }
-        let mut verdicts = vec![Verdict::Pending; self.declars.len()];
+        let mut verdicts = vec![Verdict::Pending; self.plan.members.len()];
         let mut dag = LeanDag::new(&self.config);
         let mut reconstructed = new_fx_index_map();
         let mut ctx = TcCtx::new_reconstruction(self, &mut dag);
-        for (index, (_, declaration)) in self.declars.iter().enumerate() {
-            if !preflight[index] || !self.work_unit(index, declaration) {
+        for &unit in &self.plan.order {
+            if !preflight[unit] {
                 continue;
             }
-            if self.prerequisite_verdict(index, &verdicts)? == Verdict::Blocked {
-                verdicts[index] = Verdict::Blocked;
-            } else if declaration.is_derived() {
+            if self.prerequisite_verdict(unit, &verdicts)? == Verdict::Blocked {
+                verdicts[unit] = Verdict::Blocked;
+            } else if self.leader(unit).is_derived() {
                 ctx.reset_reconstruction();
-                reconstructed.extend(self.reconstruct_block(&mut ctx, &reconstructed, index, declaration)?);
-                verdicts[index] = Verdict::Accepted;
+                let block = self.reconstruct_unit(&mut ctx, &reconstructed, unit)?;
+                reconstructed.extend(block);
+                verdicts[unit] = Verdict::Accepted;
             } else {
                 let verified = VerifiedDerived { dag: &*ctx.dag, declars: &reconstructed, unique_counter: ctx.unique_counter };
-                verdicts[index] = self.check_ordinary(&verified, declaration, report)?;
+                verdicts[unit] = self.check_ordinary(&verified, self.leader(unit), report)?;
             }
         }
         if only.is_none() {
             let verified = VerifiedDerived { dag: ctx.dag, declars: &reconstructed, unique_counter: ctx.unique_counter };
-            self.check_remaining(&verified, &preflight, &mut verdicts, workers, report)?;
+            self.check_remaining(&verified, &mut verdicts, workers, report)?;
         }
-        Ok(self.declars.keys().zip(verdicts).filter_map(|(&name, verdict)|
-            (verdict == Verdict::Rejected).then_some(name)).collect())
+        Ok(verdicts.into_iter().enumerate().filter_map(|(unit, verdict)|
+            (verdict == Verdict::Rejected).then(|| self.leader(unit).info().name)).collect())
     }
 
-    fn reconstruct_block<'t>(
-        &'t self, ctx: &mut TcCtx<'t, 'p>, reconstructed: &DeclarMap<'t>,
-        index: usize, declaration: &Declar<'t>,
+    fn reconstruct_unit<'t>(
+        &'t self, ctx: &mut TcCtx<'t, 'p>, reconstructed: &DeclarMap<'t>, unit: usize,
     ) -> Result<DeclarMap<'t>, String> {
+        let members = &self.plan.members[unit];
+        let leader = self.leader(unit);
         capture_check(|| {
-            if matches!(declaration, Declar::Quot { .. }) {
-                let env = Env::new(&self.declars, &self.notations, EnvLimit::ByIndex(index))
-                    .with_verified_derived(reconstructed);
-                let primitive = crate::quot::reconstruct_quot(ctx, &env, declaration)?;
-                let mut out = new_fx_index_map();
-                out.insert(declaration.info().name, primitive);
-                Ok(out)
+            for &index in members {
+                let name = self.declars.get_index(index).unwrap().0;
+                if let Some(reason) = self.derived_metadata_mismatches.get(name) {
+                    return Err(format!("{reason} for {:?}", ctx.debug_print(*name)));
+                }
+            }
+            if matches!(leader, Declar::Quot { .. }) {
+                let mut family = new_fx_index_map();
+                for &index in members {
+                    let (name, declaration) = self.declars.get_index(index).unwrap();
+                    let env = Env::new_w_temp_ext(&self.declars, Some(&family), &self.notations, EnvLimit::ByIndex(index))
+                        .with_verified_derived(reconstructed);
+                    let primitive = crate::quot::reconstruct_quot(ctx, &env, declaration)?;
+                    family.insert(*name, primitive);
+                }
+                Ok(family)
             } else {
-                ctx.reconstruct_inductive(declaration, reconstructed)
+                ctx.reconstruct_inductive(leader, reconstructed)
             }
         }).map_err(CheckError::into_message).and_then(|result| result).map_err(|reason| {
-            let name = self.with_ctx(|ctx| format!("{:?}", ctx.debug_print(self.declars.get_index(index).unwrap().0.clone())));
+            let name = self.with_ctx(|ctx| format!("{:?}", ctx.debug_print(leader.info().name)));
             format!("cannot reconstruct derived block {name}: {reason}")
         })
     }
@@ -147,64 +227,89 @@ impl<'p> ExportFile<'p> {
     }
 
     fn check_remaining(
-        &self, verified: &VerifiedDerived<'_>, preflight: &[bool], verdicts: &mut [Verdict],
-        workers: usize, report: bool,
+        &self, verified: &VerifiedDerived<'_>, verdicts: &mut Vec<Verdict>, workers: usize, report: bool,
     ) -> Result<(), String> {
-        let mut levels = vec![0; self.declars.len()];
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        for (index, (_, declaration)) in self.declars.iter().enumerate() {
-            if preflight[index] || !self.work_unit(index, declaration) {
-                continue;
-            }
-            let level = self.dependencies[index].iter().copied().filter(|&dep| !preflight[dep])
-                .map(|dep| levels[dep] + 1).max().unwrap_or(0);
-            levels[index] = level;
-            if batches.len() <= level {
-                batches.resize_with(level + 1, Vec::new);
-            }
-            batches[level].push(index);
-        }
-        for batch in batches {
-            let mut ready = Vec::new();
-            for index in batch {
-                if self.prerequisite_verdict(index, verdicts)? == Verdict::Blocked {
-                    verdicts[index] = Verdict::Blocked;
+        if workers == 1 {
+            for &unit in &self.plan.order {
+                if verdicts[unit] != Verdict::Pending {
+                    continue;
+                }
+                verdicts[unit] = if self.prerequisite_verdict(unit, verdicts)? == Verdict::Blocked {
+                    Verdict::Blocked
                 } else {
-                    ready.push(index);
-                }
+                    self.check_ordinary(verified, self.leader(unit), report)?
+                };
             }
-            let check = |index| self.check_ordinary(verified, self.declars.get_index(index).unwrap().1, report);
-            if workers == 1 || ready.len() <= 1 {
-                for index in ready {
-                    verdicts[index] = check(index)?;
-                }
+            return Ok(());
+        }
+        let size = verdicts.len();
+        let mut state = QueueState {
+            verdicts: std::mem::take(verdicts), ready: Vec::new(), waiting_for: vec![0; size],
+            blocked: vec![false; size], remaining: 0, stopped: false,
+        };
+        for (unit, deps) in self.plan.dependencies.iter().enumerate() {
+            if state.verdicts[unit] != Verdict::Pending {
                 continue;
             }
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| -> Result<(), String> {
-                let mut handles = Vec::new();
-                for lane in 0..workers.min(ready.len()) {
-                    handles.push(std::thread::Builder::new().name(format!("thread_{lane}"))
-                        .stack_size(self.config.stack_size_bytes).spawn_scoped(scope, || {
-                            let mut completed = Vec::new();
-                            while let Some(&index) = ready.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                                completed.push((index, check(index)?));
-                            }
-                            Ok::<_, String>(completed)
-                        }).map_err(|error| format!("could not spawn checker worker {lane}: {error}"))?);
+            state.remaining += 1;
+            for &dependency in deps {
+                match state.verdicts[dependency] {
+                    Verdict::Pending => state.waiting_for[unit] += 1,
+                    Verdict::Blocked | Verdict::Rejected => state.blocked[unit] = true,
+                    Verdict::Accepted => (),
                 }
-                for handle in handles {
-                    let completed = match handle.join() {
-                        Ok(result) => result?,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    };
-                    for (index, verdict) in completed {
-                        verdicts[index] = verdict;
+            }
+            if state.waiting_for[unit] == 0 {
+                state.ready.push(unit);
+            }
+        }
+        let worker_count = workers.min(state.remaining);
+        let queue = ReadyQueue { state: Mutex::new(state), wake: Condvar::new() };
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(worker_count);
+            for lane in 0..worker_count {
+                let worker = std::thread::Builder::new().name(format!("thread_{lane}"))
+                    .stack_size(self.config.stack_size_bytes).spawn_scoped(scope, || {
+                        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            while let Some(mut work) = queue.take() {
+                                loop {
+                                    let (unit, blocked) = work;
+                                    let verdict = if blocked {
+                                        Verdict::Blocked
+                                    } else {
+                                        self.check_ordinary(verified, self.leader(unit), report)?
+                                    };
+                                    let Some(next) = queue.complete(unit, verdict, &self.plan.dependents[unit]) else {
+                                        break;
+                                    };
+                                    work = next;
+                                }
+                            }
+                            Ok::<_, String>(())
+                        }));
+                        match checked {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => { queue.stop(); Err(error) }
+                            Err(payload) => { queue.stop(); std::panic::resume_unwind(payload) }
+                        }
+                    });
+                match worker {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        queue.stop();
+                        return Err(format!("could not spawn checker worker {lane}: {error}"));
                     }
                 }
-                Ok(())
-            })?;
-        }
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(result) => result?,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            Ok(())
+        })?;
+        *verdicts = queue.state.into_inner().unwrap().verdicts;
         Ok(())
     }
 
