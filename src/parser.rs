@@ -11,7 +11,7 @@ use crate::util::{
 };
 use num_bigint::BigUint;
 use serde::{ Deserialize, Deserializer };
-use serde::de::{Error as DeError, Visitor};
+use serde::de::{Error as DeError, IgnoredAny, MapAccess, Visitor};
 use std::error::Error;
 use std::io::BufRead;
 use std::sync::Arc;
@@ -146,6 +146,43 @@ struct ExportJsonObject<'a> {
     val: ExportJsonVal<'a>,
     #[serde(flatten)]
     i: Option<BackRef>
+}
+
+struct ReportingBody;
+
+impl<'de> Deserialize<'de> for ReportingBody {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct BodyVisitor;
+        impl<'de> Visitor<'de> for BodyVisitor {
+            type Value = ReportingBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one declaration or one indexed body record")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<ReportingBody, M::Error> {
+                let mut index = false;
+                let mut declaration = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "in" | "il" | "ie" if !index => index = true,
+                        "in" | "il" | "ie" => return Err(M::Error::custom("More than one export index")),
+                        "meta" => return Err(M::Error::custom("Duplicate export metadata header")),
+                        kind if declaration.is_none() => {
+                            declaration = Some(matches!(kind, "axiom" | "thm" | "def" | "opaque" | "quot" | "inductive"));
+                        }
+                        _ => return Err(M::Error::custom("More than one export record on a line")),
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                if declaration != Some(!index) {
+                    return Err(M::Error::custom("Expected a declaration without an index, or one indexed value"));
+                }
+                Ok(ReportingBody)
+            }
+        }
+        de.deserialize_map(BodyVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -429,6 +466,9 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         parser.line_num += 1;
         line_buffer.clear();
     }
+    if strict_header && parser.declars.is_empty() && parser.skipped.is_empty() {
+        return Err("Export contains no declarations".into());
+    }
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -643,6 +683,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
 
     fn go1(&mut self, line: &str, strict_header: bool) -> Result<(), Box<dyn Error>> {
         use ExportJsonVal::*;
+        if strict_header {
+            serde_json::from_str::<ReportingBody>(line)?;
+        }
         let ExportJsonObject {val, i: assigned_idx} = serde_json::from_str::<ExportJsonObject>(line)?;
         match val {
             Metadata(json_val) => {

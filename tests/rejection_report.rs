@@ -56,6 +56,20 @@ fn report_requires_one_supported_header_first() {
 }
 
 #[test]
+fn only_single_body_records_and_nonempty_exports_can_report() {
+    let config = "test_resources/RejectionReport/serial.json";
+    for input in [
+        include_str!("../test_resources/RejectionReport/mixed-body.ndjson"),
+        include_str!("../test_resources/RejectionReport/nanoda-extra-header-only.ndjson"),
+        include_str!("../test_resources/RejectionReport/unknown-field-on-declaration-record.ndjson"),
+    ] {
+        let output = check(config, input);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
 fn undeclared_constant_universe_is_a_named_rejection() {
     for (input, want) in [
         (include_str!("../test_resources/RejectionReport/unbound-universe.ndjson"), json!({"failed": ["first", "second"]})),
