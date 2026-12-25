@@ -74,6 +74,12 @@ struct FileMeta<'a> {
     format: FormatMeta<'a>
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportingHeader<'a> {
+    meta: FileMeta<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 enum BackRef {
     #[serde(alias = "in")]
@@ -405,9 +411,7 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         if amt == 0 {
             return Err("Missing export metadata header".into());
         }
-        let ExportJsonVal::Metadata(meta) = serde_json::from_str::<ExportJsonObject>(&line_buffer)?.val else {
-            return Err("Export metadata must be the first record".into());
-        };
+        let ReportingHeader { meta } = serde_json::from_str(&line_buffer)?;
         check_semver(&meta)?;
         let version = semver::Version::parse(&meta.format.version)?;
         if !version.pre.is_empty() || !version.build.is_empty() {

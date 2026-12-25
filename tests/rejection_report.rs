@@ -44,6 +44,8 @@ fn report_requires_one_supported_header_first() {
         ("missing", declarations.to_owned()),
         ("late", format!("{declarations}{header}\n")),
         ("duplicate", format!("{EXPORT}{header}\n")),
+        ("duplicate meta key", include_str!("../test_resources/RejectionReport/duplicate-key.ndjson").to_owned()),
+        ("indexed header", include_str!("../test_resources/RejectionReport/index-on-header.ndjson").to_owned()),
         ("unsupported version", include_str!("../test_resources/RejectionReport/bad-version.ndjson").to_owned()),
         ("partial", include_str!("../test_resources/RejectionReport/format-only.ndjson").to_owned()),
     ] {
@@ -62,5 +64,17 @@ fn undeclared_constant_universe_is_a_named_rejection() {
         let output = check("test_resources/RejectionReport/serial.json", input);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), want);
+    }
+}
+
+#[test]
+fn wrong_universe_arity_and_projection_are_named_rejections() {
+    for input in [
+        include_str!("../test_resources/RejectionReport/wrong-arity.ndjson"),
+        include_str!("../test_resources/RejectionReport/wrong-projection.ndjson"),
+    ] {
+        let output = check("test_resources/RejectionReport/serial.json", input);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), json!({"failed": ["first", "second"]}));
     }
 }

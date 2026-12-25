@@ -289,6 +289,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// the universe parameters for the ones in the declaration we're checking.
     fn infer_const(&mut self, c_name: NamePtr<'t>, c_uparams: LevelsPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         if let Some(declar_info) = self.env.get_declar(&c_name).map(|x| x.info()).cloned() {
+            require!(self.ctx.read_levels(c_uparams).len() == self.ctx.read_levels(declar_info.uparams).len());
             if let (Check, Some(this_declar_info)) = (flag, self.declar_info) {
                 for c_uparam in self.ctx.read_levels(c_uparams).iter().copied() {
                     require!(self.ctx.all_uparams_defined(c_uparam, this_declar_info.uparams))
@@ -555,14 +556,19 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn infer_proj(&mut self, ty_name: NamePtr<'t>, idx: usize, structure: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         let structure_ty = self.infer_then_whnf(structure, flag);
         let structure_ty_may_be_prop = self.may_be_prop(structure_ty).0;
-        let (_, struct_ty_name, struct_ty_levels, struct_ty_args) = self.ctx.unfold_const_apps(structure_ty).unwrap();
-
-        let InductiveData { info: inductive_info, all_ctor_names, num_params, .. } =
-            self.env.get_structure(&struct_ty_name, true).unwrap();
+        let Some((_, struct_ty_name, struct_ty_levels, struct_ty_args)) =
+            self.ctx.unfold_const_apps(structure_ty) else {
+                reject!("Projection operand type is not an inductive application");
+            };
+        let Some(InductiveData { info: inductive_info, all_ctor_names, num_params, .. }) =
+            self.env.get_structure(&struct_ty_name, true) else {
+                reject!("Projection operand does not have a structure type");
+            };
         if inductive_info.name != ty_name {
             reject!("Invalid projection: {:?} != {:?}", self.ctx.debug_print(inductive_info.name), self.ctx.debug_print(ty_name));
         }
         let ConstructorData { info: ctor_info, .. } = self.env.get_constructor(&all_ctor_names[0]).unwrap();
+        require!(struct_ty_args.len() >= *num_params as usize);
         let mut ctor_ty = self.ctx.subst_declar_info_levels(*ctor_info, struct_ty_levels);
         for i in 0..(*num_params) {
             ctor_ty = self.whnf(ctor_ty);
