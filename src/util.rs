@@ -252,11 +252,12 @@ pub struct ExportFile<'p> {
     pub mutual_block_sizes: FxHashMap<NamePtr<'p>, (usize, usize)>,
     pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>,
     pub(crate) prerequisites: crate::prerequisites::Prerequisites<'p>,
+    pub(crate) dependencies: Vec<Vec<usize>>,
 }
 
 pub(crate) struct VerifiedDerived<'a> {
     pub(crate) dag: &'a LeanDag<'a>,
-    pub(crate) declars: DeclarMap<'a>,
+    pub(crate) declars: &'a DeclarMap<'a>,
     pub(crate) unique_counter: u32,
 }
 

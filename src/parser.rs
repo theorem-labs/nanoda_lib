@@ -443,7 +443,7 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         return Err("Export contains no declarations".into());
     }
     let prerequisites = Prerequisites::new(&parser.dag);
-    parser.check_declaration_dependencies(&prerequisites)?;
+    let dependencies = parser.declaration_dependencies(&prerequisites)?;
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -500,8 +500,17 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
         prerequisites,
+        dependencies,
     };
     Ok((export_file, parser.skipped))
+}
+
+struct DependencyWalk<'a, 'table> {
+    prerequisites: &'table Prerequisites<'a>,
+    seen_in: Vec<usize>,
+    pending: Vec<ExprPtr<'a>>,
+    dependencies: Vec<usize>,
+    stamp: usize,
 }
 
 impl<'a, R: BufRead> Parser<'a, R> {
@@ -523,10 +532,18 @@ impl<'a, R: BufRead> Parser<'a, R> {
             self.config.permitted_axioms.as_ref().map(|v| v.contains(&self.name_to_string(n))).unwrap_or(false)
     }
 
-    fn check_declaration_dependencies(&self, prerequisites: &Prerequisites<'a>) -> Result<(), String> {
-        let mut checked = vec![false; self.dag.exprs.len()];
-        let mut pending = Vec::new();
+    fn declaration_dependencies(&self, prerequisites: &Prerequisites<'a>) -> Result<Vec<Vec<usize>>, String> {
+        let mut graph = vec![Vec::new(); self.declars.len()];
+        let mut owners = (0..self.declars.len()).collect::<Vec<_>>();
+        let mut walk = DependencyWalk {
+            prerequisites,
+            seen_in: vec![0; self.dag.exprs.len()],
+            pending: Vec::new(),
+            dependencies: Vec::new(),
+            stamp: 0,
+        };
         for (index, (_, declaration)) in self.declars.iter().enumerate() {
+            walk.stamp = index + 1;
             match declaration {
                 Declar::Inductive(ind) => {
                     let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
@@ -535,93 +552,98 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         continue;
                     }
                     let end = start + size;
+                    owners[start..end].fill(start);
                     let ctor_start = start + ind.all_ind_names.len();
                     let rec_start = end - ind.all_ind_names.len() - ind.num_nested;
-                    let declarations = self.declars.values().skip(start).take(size);
-                    for member in declarations.clone() {
+                    let members = self.declars.values().skip(start).take(size);
+                    for member in members.clone() {
                         let limit = match member {
                             Declar::Inductive(_) => start,
                             Declar::Constructor(_) => ctor_start,
                             Declar::Recursor(_) => rec_start,
                             _ => return Err("unexpected declaration in an inductive block".into()),
                         };
-                        let info = member.info();
-                        self.check_expr_dependencies(info.ty, info.name, limit, prerequisites, &mut checked, &mut pending)?;
+                        self.collect_dependency_terms(member.info().name, limit, [member.info().ty], &mut walk)?;
                     }
-                    // Computation rules can call any of the generated recursors in this block.
-                    for member in declarations {
+                    for member in members {
                         if let Declar::Recursor(rec) = member {
                             for rule in rec.rec_rules.iter() {
-                                self.check_expr_dependencies(rule.val, rec.info.name, end, prerequisites, &mut checked, &mut pending)?;
+                                self.record_dependency(rec.info.name, end, rule.ctor_name, &mut walk)?;
                             }
+                            self.collect_dependency_terms(rec.info.name, end, rec.rec_rules.iter().map(|rule| rule.val), &mut walk)?;
                         }
                     }
                 }
-                Declar::Constructor(_) | Declar::Recursor(_) => (),
+                Declar::Constructor(_) | Declar::Recursor(_) => continue,
                 _ => {
                     let info = declaration.info();
                     if matches!(declaration, Declar::Quot { .. }) {
                         for requirement in prerequisites.for_quot(info.name) {
-                            self.check_prerequisite(info.name, index, *requirement)?;
+                            self.record_prerequisite(info.name, index, *requirement, &mut walk)?;
                         }
                     }
-                    self.check_expr_dependencies(info.ty, info.name, index, prerequisites, &mut checked, &mut pending)?;
-                    if let Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } = declaration {
-                        self.check_expr_dependencies(*val, info.name, index, prerequisites, &mut checked, &mut pending)?;
-                    }
+                    let value = match declaration {
+                        Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } => Some(*val),
+                        _ => None,
+                    };
+                    self.collect_dependency_terms(info.name, index, std::iter::once(info.ty).chain(value), &mut walk)?;
                 }
             }
+            let edges = &mut graph[index];
+            edges.extend(walk.dependencies.drain(..).map(|dep| owners[dep]).filter(|&dep| dep != index));
+            edges.sort_unstable();
+            edges.dedup();
         }
-        Ok(())
+        Ok(graph)
     }
 
-    fn check_expr_dependencies(
-        &self,
-        root: ExprPtr<'a>,
-        declaration: NamePtr<'a>,
-        limit: usize,
-        prerequisites: &Prerequisites<'a>,
-        checked: &mut [bool],
-        pending: &mut Vec<ExprPtr<'a>>,
+    fn collect_dependency_terms(
+        &self, declaration: NamePtr<'a>, limit: usize, roots: impl IntoIterator<Item = ExprPtr<'a>>,
+        walk: &mut DependencyWalk<'a, '_>,
     ) -> Result<(), String> {
-        pending.push(root);
-        while let Some(ptr) = pending.pop() {
-            // The permitted prefix grows monotonically, including across the phases
-            // of one inductive block. Each successful walk can reuse earlier nodes.
-            if std::mem::replace(&mut checked[ptr.idx()], true) {
+        let prerequisites = walk.prerequisites;
+        walk.pending.extend(roots);
+        while let Some(ptr) = walk.pending.pop() {
+            // Within one block the permitted prefix grows from types to computation rules.
+            if std::mem::replace(&mut walk.seen_in[ptr.idx()], walk.stamp) == walk.stamp {
                 continue;
             }
             let expr = self.dag.exprs[ptr.idx()];
             if let Expr::Const { name, .. } | Expr::Proj { ty_name: name, .. } = expr {
-                if !self.declars.get_index_of(&name).is_some_and(|index| index < limit) {
-                    return Err(format!("invalid export dependency: '{}' references '{}' before it is declared",
-                                       self.name_to_string(declaration), self.name_to_string(name)));
-                }
+                self.record_dependency(declaration, limit, name, walk)?;
             }
             for requirement in prerequisites.for_expr(expr) {
-                self.check_prerequisite(declaration, limit, requirement)?;
+                self.record_prerequisite(declaration, limit, requirement, walk)?;
             }
-            push_expr_children(expr, pending);
+            push_expr_children(expr, &mut walk.pending);
         }
         Ok(())
     }
 
-    fn check_prerequisite(
+    fn record_dependency(
+        &self, declaration: NamePtr<'a>, limit: usize, name: NamePtr<'a>, walk: &mut DependencyWalk<'a, '_>,
+    ) -> Result<(), String> {
+        let Some(index) = self.declars.get_index_of(&name).filter(|&index| index < limit) else {
+            return Err(format!("invalid export dependency: '{}' references '{}' before it is declared",
+                               self.name_to_string(declaration), self.name_to_string(name)));
+        };
+        walk.dependencies.push(index);
+        Ok(())
+    }
+
+    fn record_prerequisite(
         &self, declaration: NamePtr<'a>, limit: usize, requirement: Requirement<'a>,
+        walk: &mut DependencyWalk<'a, '_>,
     ) -> Result<(), String> {
         let error = || format!("invalid export dependency: '{}' requires earlier kernel prerequisite '{}'",
                               self.name_to_string(declaration), requirement.label);
         let (index, _, entry) = requirement.name.and_then(|name| self.declars.get_full(&name))
-            .ok_or_else(error)?;
-        if index >= limit {
-            return Err(error());
-        }
+            .filter(|(index, _, _)| *index < limit).ok_or_else(error)?;
+        walk.dependencies.push(index);
         if requirement.constructors {
             if let Declar::Inductive(ind) = entry {
-                for name in &*ind.all_ctor_names {
-                    if !self.declars.get_index_of(name).is_some_and(|index| index < limit) {
-                        return Err(format!("{} and its constructor '{}'", error(), self.name_to_string(*name)));
-                    }
+                for &name in &*ind.all_ctor_names {
+                    self.record_dependency(declaration, limit, name, walk)?;
                 }
             }
         }
