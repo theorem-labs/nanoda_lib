@@ -1,11 +1,16 @@
 use nanoda_lib::util::Config;
 use std::error::Error;
+use std::fs::File;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let path = args.next();
+    if path.as_deref() == Some("--report-rejections-version") && args.next().is_none() {
+        println!("2");
+        return ExitCode::SUCCESS;
+    }
     let report = args.next().as_deref() == Some("--report-rejections");
     let out = match path.as_deref() {
         None => Err(Box::from("This program expects a path to a configuration file.")),
@@ -13,7 +18,7 @@ fn main() -> ExitCode {
             println!("{HELP_LONG}");
             return ExitCode::SUCCESS;
         }
-        Some(p) if report => return match report_rejections(Path::new(p)) {
+        Some(p) if report => return match report_rejections(Path::new(p), args.collect()) {
             Ok(false) => ExitCode::SUCCESS,
             Ok(true) => ExitCode::from(1),
             Err(e) => {
@@ -37,13 +42,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn report_rejections(config_path: &Path) -> Result<bool, Box<dyn Error>> {
+fn report_rejections(config_path: &Path, args: Vec<String>) -> Result<bool, Box<dyn Error>> {
+    let (request, fail_fast) = match args.as_slice() {
+        [request] => (request, false),
+        [request, flag] if flag == "--fail-fast" => (request, true),
+        _ => return Err("expected a target list file and optional --fail-fast".into()),
+    };
+    let targets: Vec<String> = serde_json::from_reader(File::open(request)?)?;
     let config = Config::try_from(config_path)?;
-    let (export, _) = config.to_export_file_with_header()?;
-    let failed = export.rejected_declarations().map_err(|e| format!("Invalid export: {e}"))?;
-    let rejected = !failed.is_empty();
-    println!("{}", serde_json::json!({ "failed": failed }));
-    Ok(rejected)
+    let mut digest = Command::new("sha256sum").arg("-")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let export = config.to_export_file_with_header(digest.stdin.take().expect("piped stdin"));
+    let digest = digest.wait_with_output()?;
+    let (export, _) = export?;
+    if !digest.status.success() {
+        return Err(format!("sha256sum failed ({})", digest.status).into());
+    }
+    let output = std::str::from_utf8(&digest.stdout)?;
+    let sum = output.split_ascii_whitespace().next().unwrap_or_default();
+    if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid SHA-256 digest".into());
+    }
+    let report = export.check_targets(&targets, fail_fast)?;
+    println!("{}", serde_json::json!({
+        "export_sha256": sum,
+        "targets": report.targets,
+        "rejections": report.rejections,
+    }));
+    Ok(!report.rejections.is_empty())
 }
 
 // Returns an optional success message.

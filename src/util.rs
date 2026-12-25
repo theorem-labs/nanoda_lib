@@ -17,7 +17,7 @@ use std::fs::OpenOptions;
 use std::hash::BuildHasherDefault;
 use std::io::BufReader;
 use std::io::BufWriter;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1092,6 +1092,19 @@ impl PpDestination {
     }
 }
 
+struct CopyTo<R, W> {
+    reader: R,
+    sink: W,
+}
+
+impl<R: Read, W: Write> Read for CopyTo<R, W> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(bytes)?;
+        self.sink.write_all(&bytes[..count])?;
+        Ok(count)
+    }
+}
+
 impl Config {
     pub fn get_pp_destination(&self) -> Result<Option<PpDestination>, Box<dyn Error>> {
         if let Some(pathbuf) = self.pp_output_path.as_ref() {
@@ -1109,25 +1122,26 @@ impl Config {
     // Returns the export file, and a list of strings representing the names of "skipped" axioms
     // (axioms which were in the export file, but not allowed by the execution config).
     pub fn to_export_file<'a>(self) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
-        self.open_export(false)
+        let reader = self.export_reader()?;
+        crate::parser::parse_export(BufReader::new(reader), self, false)
     }
 
-    /// Open an export with a single supported metadata header as its first record.
-    pub fn to_export_file_with_header<'a>(self) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
-        self.open_export(true)
+    /// Parse a reportable export while copying the same bytes into the digest writer.
+    pub fn to_export_file_with_header<'a>(
+        self, sink: impl Write,
+    ) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
+        let reader = CopyTo { reader: self.export_reader()?, sink };
+        crate::parser::parse_export(BufReader::new(reader), self, true)
     }
 
-    fn open_export<'a>(self, strict_header: bool) -> Result<(ExportFile<'a>, Vec<String>), Box<dyn Error>> {
-        if let Some(pathbuf) = self.export_file_path.as_ref() {
-            match OpenOptions::new().read(true).truncate(false).open(pathbuf) {
-                Ok(file) => crate::parser::parse_export(BufReader::new(file), self, strict_header),
-                Err(e) => Err(Box::from(format!("Failed to open export file: {:?}", e))),
-            }
+    fn export_reader(&self) -> Result<Box<dyn Read>, Box<dyn Error>> {
+        if let Some(path) = self.export_file_path.as_ref() {
+            Ok(Box::new(OpenOptions::new().read(true).open(path).map_err(|error|
+                format!("Failed to open export file {path:?}: {error}"))?))
         } else if self.use_stdin {
-            let reader = BufReader::new(std::io::stdin());
-            crate::parser::parse_export(reader, self, strict_header)
+            Ok(Box::new(std::io::stdin()))
         } else {
-            panic!("Configuration file must specify en export file path or \"use_stdin\": true")
+            Err("Configuration file must specify an export file path or \"use_stdin\": true".into())
         }
     }
 }

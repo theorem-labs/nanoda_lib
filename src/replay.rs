@@ -1,27 +1,59 @@
 use crate::env::{Declar, DeclarMap, Env, EnvLimit};
 use crate::tc::{capture_check, CheckError, InferFlag, TypeChecker};
-use crate::util::{new_fx_index_map, ExportFile, LeanDag, NamePtr, TcCtx, VerifiedDerived};
+use crate::util::{new_fx_index_map, ExportFile, LeanDag, TcCtx, VerifiedDerived};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Condvar, Mutex};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Verdict {
     Pending,
     Accepted,
-    Rejected,
-    Blocked,
+    Rejected(String),
+    Blocked(usize),
+}
+
+impl Verdict {
+    fn root(&self, unit: usize) -> Option<usize> {
+        match self {
+            Self::Rejected(_) => Some(unit),
+            Self::Blocked(root) => Some(*root),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct TargetVerdict<'a> {
+    name: &'a str,
+    verdict: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct TargetReport<'a> {
+    pub targets: Vec<TargetVerdict<'a>>,
+    pub rejections: BTreeMap<String, String>,
+}
+
+fn merge_root(current: &mut Option<usize>, new: Option<usize>) {
+    if let Some(new) = new {
+        *current = Some(current.map_or(new, |old| old.min(new)));
+    }
 }
 
 struct QueueState {
     verdicts: Vec<Verdict>,
     ready: Vec<usize>,
     waiting_for: Vec<usize>,
-    blocked: Vec<bool>,
+    blocked: Vec<Option<usize>>,
     remaining: usize,
     stopped: bool,
 }
 
 impl QueueState {
-    fn pop(&mut self) -> Option<(usize, bool)> {
+    fn pop(&mut self) -> Option<(usize, Option<usize>)> {
         if self.stopped {
             return None;
         }
@@ -29,11 +61,12 @@ impl QueueState {
     }
 
     fn complete(&mut self, unit: usize, verdict: Verdict, dependents: &[usize]) {
+        let root = verdict.root(unit);
         self.verdicts[unit] = verdict;
         self.remaining -= 1;
         for &dependent in dependents {
             if self.verdicts[dependent] == Verdict::Pending {
-                self.blocked[dependent] |= verdict != Verdict::Accepted;
+                merge_root(&mut self.blocked[dependent], root);
                 self.waiting_for[dependent] -= 1;
                 if self.waiting_for[dependent] == 0 {
                     self.ready.push(dependent);
@@ -49,7 +82,7 @@ struct ReadyQueue {
 }
 
 impl ReadyQueue {
-    fn take(&self) -> Option<(usize, bool)> {
+    fn take(&self) -> Option<(usize, Option<usize>)> {
         let mut state = self.state.lock().unwrap();
         loop {
             if let Some(work) = state.pop() {
@@ -62,7 +95,7 @@ impl ReadyQueue {
         }
     }
 
-    fn complete(&self, unit: usize, verdict: Verdict, dependents: &[usize]) -> Option<(usize, bool)> {
+    fn complete(&self, unit: usize, verdict: Verdict, dependents: &[usize]) -> Option<(usize, Option<usize>)> {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             return None;
@@ -101,33 +134,69 @@ impl<'p> ExportFile<'p> {
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    /// Run the reporting checker and return only independent declaration rejections.
-    pub fn rejected_declarations(&self) -> Result<Vec<String>, String> {
-        let roots = self.check_declarations(self.config.num_threads.max(1), true, None)?;
-        let mut names = self.with_ctx(|ctx| roots.into_iter()
-            .map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>());
-        names.sort_unstable();
-        Ok(names)
+    pub fn check_targets<'a>(&self, targets: &'a [String], fail_fast: bool) -> Result<TargetReport<'a>, String> {
+        let verdicts = self.check_declarations(self.config.num_threads.max(1), !fail_fast, None)?;
+        self.with_ctx(|ctx| {
+            let mut seen = HashSet::new();
+            let mut units = Vec::with_capacity(targets.len());
+            let mut root_labels = HashMap::new();
+            for printed in targets {
+                let name = ctx.read_target_name(printed)
+                    .ok_or_else(|| format!("invalid target name '{printed}'"))?;
+                if !seen.insert(name) {
+                    return Err(format!("duplicate target declaration '{printed}'"));
+                }
+                let index = self.declars.get_index_of(&name)
+                    .ok_or_else(|| format!("requested declaration '{printed}' is missing from the export"))?;
+                let unit = self.plan.owners[index];
+                units.push(unit);
+                if matches!(verdicts[unit], Verdict::Rejected(_)) {
+                    root_labels.insert(unit, printed.as_str());
+                }
+            }
+            let root_name = |unit| root_labels.get(&unit).map(|name| (*name).to_owned())
+                .unwrap_or_else(|| ctx.report_name(self.leader(unit).info().name));
+            let mut rejections = BTreeMap::new();
+            for (unit, verdict) in verdicts.iter().enumerate() {
+                if let Verdict::Rejected(reason) = verdict {
+                    let label = root_name(unit);
+                    if (!root_labels.contains_key(&unit) && targets.contains(&label))
+                        || rejections.insert(label.clone(), reason.clone()).is_some()
+                    {
+                        return Err(format!("ambiguous rejection label '{label}'"));
+                    }
+                }
+            }
+            let targets = targets.iter().zip(units).map(|(name, unit)| {
+                let (verdict, root) = match &verdicts[unit] {
+                    Verdict::Accepted => ("accepted", None),
+                    Verdict::Rejected(_) => ("rejected", Some(name.clone())),
+                    Verdict::Blocked(root) => ("skipped", Some(root_name(*root))),
+                    Verdict::Pending => return Err(format!("requested declaration '{name}' was not checked")),
+                };
+                Ok(TargetVerdict { name, verdict, root })
+            }).collect::<Result<Vec<_>, String>>()?;
+            Ok(TargetReport { targets, rejections })
+        })
     }
 
     fn leader(&self, unit: usize) -> &Declar<'p> {
         self.declars.get_index(self.plan.members[unit][0]).unwrap().1
     }
 
-    fn prerequisite_verdict(&self, unit: usize, verdicts: &[Verdict]) -> Result<Verdict, String> {
-        let mut result = Verdict::Accepted;
+    fn prerequisite_root(&self, unit: usize, verdicts: &[Verdict]) -> Result<Option<usize>, String> {
+        let mut root = None;
         for &dependency in &self.plan.dependencies[unit] {
-            match verdicts[dependency] {
-                Verdict::Pending => return Err("installation unit scheduled before its prerequisites".into()),
-                Verdict::Blocked | Verdict::Rejected => result = Verdict::Blocked,
-                Verdict::Accepted => (),
+            if verdicts[dependency] == Verdict::Pending {
+                return Err("installation unit scheduled before its prerequisites".into());
             }
+            merge_root(&mut root, verdicts[dependency].root(dependency));
         }
-        Ok(result)
+        Ok(root)
     }
 
     /// Verify derived installation units and their predecessors before sharing the arena.
-    fn check_scheduled(&self, workers: usize, report: bool, only: Option<usize>) -> Result<Vec<NamePtr<'p>>, String> {
+    fn check_scheduled(&self, workers: usize, report: bool, only: Option<usize>) -> Result<Vec<Verdict>, String> {
         let mut preflight = vec![false; self.plan.members.len()];
         if let Some(unit) = only {
             preflight[unit] = true;
@@ -150,8 +219,8 @@ impl<'p> ExportFile<'p> {
             if !preflight[unit] {
                 continue;
             }
-            if self.prerequisite_verdict(unit, &verdicts)? == Verdict::Blocked {
-                verdicts[unit] = Verdict::Blocked;
+            if let Some(root) = self.prerequisite_root(unit, &verdicts)? {
+                verdicts[unit] = Verdict::Blocked(root);
             } else if self.leader(unit).is_derived() {
                 ctx.reset_reconstruction();
                 let block = self.reconstruct_unit(&mut ctx, &reconstructed, unit)?;
@@ -166,8 +235,7 @@ impl<'p> ExportFile<'p> {
             let verified = VerifiedDerived { dag: ctx.dag, declars: &reconstructed, unique_counter: ctx.unique_counter };
             self.check_remaining(&verified, &mut verdicts, workers, report)?;
         }
-        Ok(verdicts.into_iter().enumerate().filter_map(|(unit, verdict)|
-            (verdict == Verdict::Rejected).then(|| self.leader(unit).info().name)).collect())
+        Ok(verdicts)
     }
 
     fn reconstruct_unit<'t>(
@@ -221,7 +289,7 @@ impl<'p> ExportFile<'p> {
             }
         }) {
             Ok(()) => Ok(Verdict::Accepted),
-            Err(CheckError::Rejected(_)) if report => Ok(Verdict::Rejected),
+            Err(CheckError::Rejected(reason)) if report => Ok(Verdict::Rejected(reason)),
             Err(error) => Err(error.into_message()),
         }
     }
@@ -234,8 +302,8 @@ impl<'p> ExportFile<'p> {
                 if verdicts[unit] != Verdict::Pending {
                     continue;
                 }
-                verdicts[unit] = if self.prerequisite_verdict(unit, verdicts)? == Verdict::Blocked {
-                    Verdict::Blocked
+                verdicts[unit] = if let Some(root) = self.prerequisite_root(unit, verdicts)? {
+                    Verdict::Blocked(root)
                 } else {
                     self.check_ordinary(verified, self.leader(unit), report)?
                 };
@@ -245,7 +313,7 @@ impl<'p> ExportFile<'p> {
         let size = verdicts.len();
         let mut state = QueueState {
             verdicts: std::mem::take(verdicts), ready: Vec::new(), waiting_for: vec![0; size],
-            blocked: vec![false; size], remaining: 0, stopped: false,
+            blocked: vec![None; size], remaining: 0, stopped: false,
         };
         for (unit, deps) in self.plan.dependencies.iter().enumerate() {
             if state.verdicts[unit] != Verdict::Pending {
@@ -253,10 +321,10 @@ impl<'p> ExportFile<'p> {
             }
             state.remaining += 1;
             for &dependency in deps {
-                match state.verdicts[dependency] {
-                    Verdict::Pending => state.waiting_for[unit] += 1,
-                    Verdict::Blocked | Verdict::Rejected => state.blocked[unit] = true,
-                    Verdict::Accepted => (),
+                if state.verdicts[dependency] == Verdict::Pending {
+                    state.waiting_for[unit] += 1;
+                } else {
+                    merge_root(&mut state.blocked[unit], state.verdicts[dependency].root(dependency));
                 }
             }
             if state.waiting_for[unit] == 0 {
@@ -274,8 +342,8 @@ impl<'p> ExportFile<'p> {
                             while let Some(mut work) = queue.take() {
                                 loop {
                                     let (unit, blocked) = work;
-                                    let verdict = if blocked {
-                                        Verdict::Blocked
+                                    let verdict = if let Some(root) = blocked {
+                                        Verdict::Blocked(root)
                                     } else {
                                         self.check_ordinary(verified, self.leader(unit), report)?
                                     };
@@ -313,7 +381,7 @@ impl<'p> ExportFile<'p> {
         Ok(())
     }
 
-    fn check_declarations(&self, workers: usize, report: bool, only: Option<usize>) -> Result<Vec<NamePtr<'p>>, String> {
+    fn check_declarations(&self, workers: usize, report: bool, only: Option<usize>) -> Result<Vec<Verdict>, String> {
         if self.config.stack_size_bytes == 0 {
             return Err("stack_size_bytes must be greater than zero".into());
         }
