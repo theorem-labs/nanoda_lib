@@ -406,7 +406,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     e = self.whnf(e);
                     param_locals.push(local_);
                 }
-                _ => panic!("exhausted telescope early"),
+                _ => crate::tc::reject!("exhausted parameter telescope while reconstructing the inductive block"),
             }
         }
         (param_locals, e)
