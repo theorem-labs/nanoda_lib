@@ -441,6 +441,7 @@ pub(crate) fn parse_export<'p, R: BufRead>(
     if strict_header && parser.declars.is_empty() && parser.skipped.is_empty() {
         return Err("Export contains no declarations".into());
     }
+    parser.check_declaration_dependencies()?;
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -519,6 +520,80 @@ impl<'a, R: BufRead> Parser<'a, R> {
             self.config.permitted_axioms.as_ref().map(|v| v.contains(&self.name_to_string(n))).unwrap_or(false)
     }
 
+    fn check_declaration_dependencies(&self) -> Result<(), String> {
+        let mut checked = vec![false; self.dag.exprs.len()];
+        let mut pending = Vec::new();
+        for (index, (_, declaration)) in self.declars.iter().enumerate() {
+            match declaration {
+                Declar::Inductive(ind) => {
+                    let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
+                        .ok_or("missing inductive block")?;
+                    if index != start {
+                        continue;
+                    }
+                    let end = start + size;
+                    let ctor_start = start + ind.all_ind_names.len();
+                    let rec_start = end - ind.all_ind_names.len() - ind.num_nested;
+                    let declarations = self.declars.values().skip(start).take(size);
+                    for member in declarations.clone() {
+                        let limit = match member {
+                            Declar::Inductive(_) => start,
+                            Declar::Constructor(_) => ctor_start,
+                            Declar::Recursor(_) => rec_start,
+                            _ => return Err("unexpected declaration in an inductive block".into()),
+                        };
+                        let info = member.info();
+                        self.check_expr_dependencies(info.ty, info.name, limit, &mut checked, &mut pending)?;
+                    }
+                    // Computation rules can call any of the generated recursors in this block.
+                    for member in declarations {
+                        if let Declar::Recursor(rec) = member {
+                            for rule in rec.rec_rules.iter() {
+                                self.check_expr_dependencies(rule.val, rec.info.name, end, &mut checked, &mut pending)?;
+                            }
+                        }
+                    }
+                }
+                Declar::Constructor(_) | Declar::Recursor(_) => (),
+                _ => {
+                    let info = declaration.info();
+                    self.check_expr_dependencies(info.ty, info.name, index, &mut checked, &mut pending)?;
+                    if let Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } = declaration {
+                        self.check_expr_dependencies(*val, info.name, index, &mut checked, &mut pending)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_expr_dependencies(
+        &self,
+        root: ExprPtr<'a>,
+        declaration: NamePtr<'a>,
+        limit: usize,
+        checked: &mut [bool],
+        pending: &mut Vec<ExprPtr<'a>>,
+    ) -> Result<(), String> {
+        pending.push(root);
+        while let Some(ptr) = pending.pop() {
+            // The permitted prefix grows monotonically, including across the phases
+            // of one inductive block. Each successful walk can reuse earlier nodes.
+            if std::mem::replace(&mut checked[ptr.idx()], true) {
+                continue;
+            }
+            let expr = self.dag.exprs[ptr.idx()];
+            if let Expr::Const { name, .. } | Expr::Proj { ty_name: name, .. } = expr {
+                if !self.declars.get_index_of(&name).is_some_and(|index| index < limit) {
+                    return Err(format!("invalid export dependency: '{}' references '{}' before it is declared",
+                                       self.name_to_string(declaration), self.name_to_string(name)));
+                }
+            }
+            push_expr_children(expr, pending);
+        }
+        Ok(())
+    }
+
     fn num_loose_bvars(&self, e: ExprPtr<'a>) -> u16 {
         self.dag.exprs.get_index(e.idx()).unwrap().num_loose_bvars()
     }
@@ -594,15 +669,12 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
 
-        let type_infos: FxHashMap<_, _> = types.iter().map(|ty| (ty.name, ty)).collect();
         let mut ctors_by_type = new_fx_hash_map();
         for ctor in ctors {
-            let Some(inductive) = type_infos.get(&ctor.induct) else {
+            if !type_order.contains(&ctor.induct) {
                 return Err(error(format!("constructor {} must belong to an inductive in the same block", ctor.name)))
-            };
-            if ctor.is_unsafe || ctor.num_params != inductive.num_params || ctor.uparams != inductive.uparams
-                || inductive.ctors.get(usize::from(ctor.cidx)) != Some(&ctor.name)
-            {
+            }
+            if ctor.is_unsafe {
                 return Err(error(format!("invalid metadata for constructor {}", ctor.name)));
             }
             ctors_by_type.entry(ctor.induct).or_insert_with(new_fx_hash_set).insert(ctor.name);
@@ -610,10 +682,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
 
         let empty = new_fx_hash_set();
         for ty in types {
-            if ty.is_unsafe || ty.all != type_order
-                || ty.num_params != root.num_params || ty.uparams != root.uparams
-                || ty.num_nested != root.num_nested
-            {
+            if ty.is_unsafe || ty.all != type_order {
                 return Err(error(format!("invalid metadata for inductive type {}", ty.name)));
             }
             let expected_ctors = ctors_by_type.get(&ty.name).unwrap_or(&empty);
@@ -624,6 +693,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
 
+        let mut auxiliary_owners = new_fx_hash_set();
         for rec in recs {
             if rec.is_unsafe || rec.all != type_order {
                 return Err(error(format!("invalid metadata for recursor {}", rec.name)))
@@ -637,17 +707,22 @@ impl<'a, R: BufRead> Parser<'a, R> {
             let nested = prefix == root_name && suffix.strip_prefix("rec_")
                 .and_then(|index| index.parse::<u16>().ok().filter(|i| i.to_string() == index))
                 .is_some_and(|i| i != 0 && i <= root.num_nested);
+            let owner = self.recursor_major_type(rec)?
+                .ok_or_else(|| error(format!("invalid major premise for {}", self.name_to_string(name))))?;
             let mut expected = if let Some(ty) = base {
+                if owner != prefix {
+                    return Err(error(format!("invalid base recursor owner {} for {}", self.name_to_string(owner),
+                                             self.name_to_string(name))));
+                }
                 ty.ctors.iter().map(|&idx| self.get_name_ptr(idx)).collect::<Result<FxHashSet<_>, _>>()?
             } else if nested {
-                let owner = self.recursor_major_type(rec)?
-                    .ok_or_else(|| error("invalid auxiliary recursor major premise".into()))?;
                 if base_recursors.contains_key(&owner) {
                     return Err(error("auxiliary recursor must name an earlier container".into()));
                 }
                 let Some(Declar::Inductive(ind)) = self.declars.get(&owner) else {
                     return Err(error(format!("missing recursor container {}", self.name_to_string(owner))));
                 };
+                auxiliary_owners.insert(owner);
                 for name in &*ind.all_ctor_names {
                     if !matches!(self.declars.get(name), Some(Declar::Constructor(ctor)) if ctor.inductive_name == owner) {
                         return Err(error(format!("invalid container constructor {}", self.name_to_string(*name))));
@@ -668,7 +743,70 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 return Err(error(format!("missing recursor rules for {}", self.name_to_string(name))));
             }
         }
-        Ok(())
+        self.check_auxiliary_owners(ctors, root.num_params, auxiliary_owners).map_err(error)
+    }
+
+    fn check_auxiliary_owners(
+        &self,
+        ctors: &[Constructor],
+        num_params: u16,
+        mut needed: FxHashSet<NamePtr<'a>>,
+    ) -> Result<(), String> {
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for ctor in ctors {
+            self.push_constructor_fields(self.get_expr_ptr(ctor.ty)?, num_params, &mut pending);
+        }
+        let mut checked_exprs = new_fx_hash_set();
+        let mut reached = new_fx_hash_set();
+        while let Some(ptr) = pending.pop() {
+            if !checked_exprs.insert(ptr) {
+                continue;
+            }
+            let expr = self.dag.exprs[ptr.idx()];
+            if let Expr::Const { name, .. } = expr {
+                if let Some(Declar::Inductive(ind)) = self.declars.get(&name) {
+                    for &member in &*ind.all_ind_names {
+                        if !reached.insert(member) {
+                            continue;
+                        }
+                        needed.remove(&member);
+                        if needed.is_empty() {
+                            return Ok(());
+                        }
+                        let Some(Declar::Inductive(member)) = self.declars.get(&member) else {
+                            return Err("missing mutual member of an earlier container".into());
+                        };
+                        // Specialization substitutes terms from field expressions already visited
+                        // here. Only names in these earlier constructor fields can add new owners.
+                        for name in &*member.all_ctor_names {
+                            let Some(Declar::Constructor(ctor)) = self.declars.get(name) else {
+                                return Err("missing constructor of an earlier container".into());
+                            };
+                            self.push_constructor_fields(ctor.info.ty, member.num_params, &mut pending);
+                        }
+                    }
+                }
+            }
+            push_expr_children(expr, &mut pending);
+        }
+        let name = needed.into_iter().min_by_key(|name| name.idx())
+            .ok_or("missing unchecked auxiliary recursor owner")?;
+        Err(format!("auxiliary recursor owner {} does not occur in the constructor field closure",
+                    self.name_to_string(name)))
+    }
+
+    fn push_constructor_fields(&self, mut ty: ExprPtr<'a>, mut num_params: u16, fields: &mut Vec<ExprPtr<'a>>) {
+        while let Expr::Pi { binder_type, body, .. } = self.dag.exprs[ty.idx()] {
+            if num_params == 0 {
+                fields.push(binder_type);
+            } else {
+                num_params -= 1;
+            }
+            ty = body;
+        }
     }
 
     fn recursor_major_type(&self, rec: &Recursor) -> Result<Option<NamePtr<'a>>, String> {
@@ -1100,6 +1238,19 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
         Ok(())
+    }
+}
+
+fn push_expr_children<'a>(expr: Expr<'a>, pending: &mut Vec<ExprPtr<'a>>) {
+    match expr {
+        Expr::App { fun, arg, .. } => pending.extend([arg, fun]),
+        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } =>
+            pending.extend([body, binder_type]),
+        Expr::Let { binder_type, val, body, .. } => pending.extend([body, val, binder_type]),
+        Expr::Proj { structure, .. } => pending.push(structure),
+        Expr::Local { binder_type, .. } => pending.push(binder_type),
+        Expr::Const { .. } | Expr::Sort { .. } | Expr::Var { .. }
+        | Expr::StringLit { .. } | Expr::NatLit { .. } => (),
     }
 }
 
