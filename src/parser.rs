@@ -5,13 +5,14 @@ use crate::expr::{BinderStyle, Expr};
 use crate::hash64;
 use crate::level::Level;
 use crate::name::Name;
+use crate::prerequisites::{Prerequisites, Requirement};
 use crate::util::{
     new_fx_hash_map, new_fx_index_map, new_fx_hash_set, BigUintPtr, Config, DagMarker, ExprPtr, FxHashMap, FxHashSet, FxIndexMap,
     LeanDag, LevelPtr, LevelsPtr, NamePtr, StringPtr,
 };
 use num_bigint::BigUint;
 use serde::{ Deserialize, Deserializer };
-use serde::de::{Error as DeError, Visitor};
+use serde::de::{Error as DeError, IgnoredAny, MapAccess, Visitor};
 use std::error::Error;
 use std::io::BufRead;
 use std::sync::Arc;
@@ -47,7 +48,8 @@ pub struct Parser<'a, R: BufRead> {
     /// Tracks axiom names that were found in the export file, but not white-listed,
     /// for use when `unpermitted_axiom_hard_error: false`
     skipped: Vec<String>,
-    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>
+    mutual_block_sizes: FxHashMap<NamePtr<'a>, (usize, usize)>,
+    derived_metadata_mismatches: FxHashMap<NamePtr<'a>, &'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -74,6 +76,12 @@ struct FileMeta<'a> {
     format: FormatMeta<'a>
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportingHeader<'a> {
+    meta: FileMeta<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 enum BackRef {
     #[serde(alias = "in")]
@@ -85,52 +93,19 @@ enum BackRef {
 }
 
 impl BackRef {
-    fn assert_in(self, (idx, inserted): (usize, bool)) {
+    fn check(
+        observed: Option<Self>,
+        (idx, inserted): (usize, bool),
+        kind: fn(u32) -> Self,
+    ) -> Result<(), String> {
+        let expected = kind(u32::try_from(idx).map_err(|_| "too many indexed export records")?);
         if !inserted {
-            eprintln!("Attempted to insert duplicate Name; not supported by this checker");
-            std::process::exit(2);
+            return Err(format!("duplicate indexed value at {observed:?}"));
         }
-        let lhs = u32::try_from(idx).unwrap();
-        if self != BackRef::In(lhs) {
-            eprintln!(
-                "Declined: Name back-reference mismatch, expected {:?}, found {:?}. Back-refs must be continuous.",
-                BackRef::In(lhs),
-                self
-            );
-            std::process::exit(2);
+        if observed.as_ref() != Some(&expected) {
+            return Err(format!("expected index {expected:?}, found {observed:?}"));
         }
-    }
-
-    fn assert_il(self, (idx, inserted): (usize, bool)) {
-        if !inserted {
-            eprintln!("Attempted to insert duplicate Level; not supported by this checker");
-            std::process::exit(2);
-        }
-        let lhs = u32::try_from(idx).unwrap();
-        if self != BackRef::Il(lhs) {
-            eprintln!(
-                "Declined: Level back-reference mismatch, expected {:?}, found {:?}. Back-refs must be continuous.",
-                BackRef::Il(lhs),
-                self
-            );
-            std::process::exit(2);
-        }
-    }
-
-    fn assert_ie(self, (idx, inserted): (usize, bool)) {
-        if !inserted {
-            eprintln!("Attempted to insert duplicate Expr; not supported by this checker");
-            std::process::exit(2);
-        }
-        let lhs = u32::try_from(idx).unwrap();
-        if self != BackRef::Ie(lhs) {
-            eprintln!(
-                "Declined: Expr back-reference mismatch, expected {:?}, found {:?}. Back-refs must be continuous.",
-                BackRef::Ie(lhs),
-                self
-            );
-            std::process::exit(2);
-        }
+        Ok(())
     }
 }
 
@@ -140,6 +115,43 @@ struct ExportJsonObject<'a> {
     val: ExportJsonVal<'a>,
     #[serde(flatten)]
     i: Option<BackRef>
+}
+
+struct ReportingBody;
+
+impl<'de> Deserialize<'de> for ReportingBody {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct BodyVisitor;
+        impl<'de> Visitor<'de> for BodyVisitor {
+            type Value = ReportingBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one declaration or one indexed body record")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<ReportingBody, M::Error> {
+                let mut index = false;
+                let mut declaration = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "in" | "il" | "ie" if !index => index = true,
+                        "in" | "il" | "ie" => return Err(M::Error::custom("More than one export index")),
+                        "meta" => return Err(M::Error::custom("Duplicate export metadata header")),
+                        kind if declaration.is_none() => {
+                            declaration = Some(matches!(kind, "axiom" | "thm" | "def" | "opaque" | "quot" | "inductive"));
+                        }
+                        _ => return Err(M::Error::custom("More than one export record on a line")),
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                if declaration != Some(!index) {
+                    return Err(M::Error::custom("Expected a declaration without an index, or one indexed value"));
+                }
+                Ok(ReportingBody)
+            }
+        }
+        de.deserialize_map(BodyVisitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -338,6 +350,8 @@ enum ExportJsonVal<'a> {
         #[serde(rename = "type")]
         ty: u32,
         value: u32,
+        #[serde(default)]
+        all: Vec<u32>,
     },
     #[serde(rename = "def")]
     Defn {
@@ -349,7 +363,8 @@ enum ExportJsonVal<'a> {
         value: u32,
         #[serde(rename = "hints")]
         hint: ReducibilityHint,
-        //all: Vec<usize>,
+        #[serde(default)]
+        all: Vec<u32>,
         safety: DefinitionSafety
     },
     #[serde(rename = "opaque")]
@@ -361,7 +376,9 @@ enum ExportJsonVal<'a> {
         ty: u32,
         value: u32,
         #[serde(rename = "isUnsafe")]
-        is_unsafe: bool
+        is_unsafe: bool,
+        #[serde(default)]
+        all: Vec<u32>,
     },
     #[serde(rename = "quot")]
     Quot {
@@ -389,18 +406,45 @@ pub fn parse_export_file<'p, R: BufRead>(
     config: Config,
 
 ) -> Result<(crate::util::ExportFile<'p>, Vec<String>), Box<dyn Error>> {
+    parse_export(buf_reader, config, false)
+}
+
+pub(crate) fn parse_export<'p, R: BufRead>(
+    buf_reader: R,
+    config: Config,
+    strict_header: bool,
+) -> Result<(crate::util::ExportFile<'p>, Vec<String>), Box<dyn Error>> {
     let mut parser = Parser::new(buf_reader, config);
     let mut line_buffer = String::new();
 
+    if strict_header {
+        let amt = parser.buf_reader.read_line(&mut line_buffer)?;
+        if amt == 0 {
+            return Err("Missing export metadata header".into());
+        }
+        let ReportingHeader { meta } = serde_json::from_str(&line_buffer)?;
+        check_semver(&meta)?;
+        let version = semver::Version::parse(&meta.format.version)?;
+        if !version.pre.is_empty() || !version.build.is_empty() {
+            return Err("Expected a numbered 3.1 export format".into());
+        }
+        parser.line_num += 1;
+        line_buffer.clear();
+    }
     loop {
         let amt = parser.buf_reader.read_line(&mut line_buffer)?;
         if amt == 0 {
             break
         }
-        parser.go1(line_buffer.as_str())?;
+        parser.go1(line_buffer.as_str(), strict_header)?;
         parser.line_num += 1;
         line_buffer.clear();
     }
+    if strict_header && parser.declars.is_empty() && parser.skipped.is_empty() {
+        return Err("Export contains no declarations".into());
+    }
+    let prerequisites = Prerequisites::new(&parser.dag);
+    let plan = parser.installation_plan(&prerequisites)?;
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -420,6 +464,12 @@ pub fn parse_export_file<'p, R: BufRead>(
     }
     
     let name_cache = parser.dag.mk_name_cache();
+    if strict_header {
+        let quotients = parser.declars.values().filter(|d| matches!(d, Declar::Quot { .. })).count();
+        if quotients != 0 && quotients != 4 {
+            return Err("Incomplete quotient block".into());
+        }
+    }
     // Maps inductive names to exported recursor names. This is later reused in the inductive
     // module to require that the set of derived recursors matches the set of exported recursors,
     // so that additional "unassociated" recursors cannot be added to the environment.
@@ -427,11 +477,10 @@ pub fn parse_export_file<'p, R: BufRead>(
     for declar in parser.declars.values() {
         match declar {
             Declar::Constructor(ConstructorData {inductive_name, info, ..}) => {
-                match parser.declars.get(inductive_name).unwrap() {
-                    Declar::Inductive(InductiveData {all_ctor_names, ..}) => {
-                        assert!(all_ctor_names.contains(&info.name))
-                    },
-                    _ => panic!("failed to find inductive {:?}", parser.name_to_string(*inductive_name))
+                if !matches!(parser.declars.get(inductive_name),
+                    Some(Declar::Inductive(ind)) if ind.all_ctor_names.contains(&info.name))
+                {
+                    return Err(format!("Invalid owner of constructor {}", parser.name_to_string(info.name)).into());
                 }
             }
             Declar::Recursor(RecursorData {all_inductives, info, ..}) => {
@@ -451,8 +500,27 @@ pub fn parse_export_file<'p, R: BufRead>(
         config: parser.config,
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
+        prerequisites,
+        plan,
+        derived_metadata_mismatches: parser.derived_metadata_mismatches,
     };
     Ok((export_file, parser.skipped))
+}
+
+pub(crate) struct InstallationPlan {
+    pub(crate) members: Vec<Vec<usize>>,
+    pub(crate) owners: Vec<usize>,
+    pub(crate) dependencies: Vec<Vec<usize>>,
+    pub(crate) dependents: Vec<Vec<usize>>,
+    pub(crate) order: Vec<usize>,
+}
+
+struct DependencyWalk<'a, 'table> {
+    prerequisites: &'table Prerequisites<'a>,
+    seen_in: Vec<usize>,
+    pending: Vec<ExprPtr<'a>>,
+    dependencies: Vec<usize>,
+    stamp: usize,
 }
 
 impl<'a, R: BufRead> Parser<'a, R> {
@@ -465,7 +533,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
             notations: new_fx_hash_map(),
             config,
             skipped: Vec::new(),
-            mutual_block_sizes: new_fx_hash_map()
+            mutual_block_sizes: new_fx_hash_map(),
+            derived_metadata_mismatches: new_fx_hash_map(),
         }
     }
     
@@ -474,56 +543,228 @@ impl<'a, R: BufRead> Parser<'a, R> {
             self.config.permitted_axioms.as_ref().map(|v| v.contains(&self.name_to_string(n))).unwrap_or(false)
     }
 
+    fn installation_plan(&self, prerequisites: &Prerequisites<'a>) -> Result<InstallationPlan, String> {
+        let quotient = self.declars.iter().enumerate().filter_map(|(index, (_, declaration))|
+            matches!(declaration, Declar::Quot { .. }).then_some(index)).collect::<Vec<_>>();
+        if !quotient.is_empty() {
+            let expected = ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"];
+            if quotient.len() != expected.len() || !quotient.iter().zip(expected).all(|(&index, name)|
+                self.name_to_string(*self.declars.get_index(index).unwrap().0) == name)
+            {
+                return Err("invalid export dependency: incomplete or misordered quotient installation unit".into());
+            }
+        }
+        let mut members = Vec::new();
+        let mut owners = vec![usize::MAX; self.declars.len()];
+        for (index, (_, declaration)) in self.declars.iter().enumerate() {
+            if owners[index] != usize::MAX {
+                continue;
+            }
+            let unit: Vec<usize> = match declaration {
+                Declar::Quot { .. } => quotient.clone(),
+                Declar::Inductive(ind) => {
+                    let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
+                        .ok_or("missing inductive block")?;
+                    (start..start + size).collect()
+                }
+                Declar::Constructor(_) | Declar::Recursor(_) => return Err("orphaned inductive member".into()),
+                _ => vec![index],
+            };
+            for &member in &unit {
+                owners[member] = members.len();
+            }
+            members.push(unit);
+        }
+        let mut graph = vec![Vec::new(); members.len()];
+        let mut walk = DependencyWalk {
+            prerequisites,
+            seen_in: vec![0; self.dag.exprs.len()],
+            pending: Vec::new(),
+            dependencies: Vec::new(),
+            stamp: 0,
+        };
+        for (index, (_, declaration)) in self.declars.iter().enumerate() {
+            walk.stamp = index + 1;
+            match declaration {
+                Declar::Inductive(ind) => {
+                    let &(start, size) = self.mutual_block_sizes.get(&ind.info.name)
+                        .ok_or("missing inductive block")?;
+                    if index != start {
+                        continue;
+                    }
+                    let end = start + size;
+                    let ctor_start = start + ind.all_ind_names.len();
+                    let rec_start = end - ind.all_ind_names.len() - ind.num_nested;
+                    let owner = owners[index];
+                    let members = self.declars.values().skip(start).take(size);
+                    for member in members.clone() {
+                        let (limit, kernel_input) = match member {
+                            Declar::Inductive(_) => (start, true),
+                            Declar::Constructor(_) => (ctor_start, true),
+                            Declar::Recursor(_) => (rec_start, false),
+                            _ => return Err("unexpected declaration in an inductive block".into()),
+                        };
+                        self.collect_dependency_terms(member.info().name, limit, [member.info().ty], &mut walk)?;
+                        if kernel_input {
+                            graph[owner].extend(walk.dependencies.iter().copied().map(|dep| owners[dep]).filter(|&dep| dep != owner));
+                        }
+                        walk.dependencies.clear();
+                    }
+                    for member in members {
+                        if let Declar::Recursor(rec) = member {
+                            for rule in rec.rec_rules.iter() {
+                                self.record_dependency(rec.info.name, end, rule.ctor_name, &mut walk)?;
+                            }
+                            self.collect_dependency_terms(rec.info.name, end, rec.rec_rules.iter().map(|rule| rule.val), &mut walk)?;
+                        }
+                    }
+                    // Recursor signatures and rules are outputs, not installation inputs.
+                    walk.dependencies.clear();
+                }
+                Declar::Constructor(_) | Declar::Recursor(_) => continue,
+                Declar::Quot { info } => {
+                    self.collect_dependency_terms(info.name, index, [info.ty], &mut walk)?;
+                    // The quotient family is installed from the fixed prerequisites.
+                    walk.dependencies.clear();
+                    for requirement in prerequisites.for_quot(info.name) {
+                        self.record_prerequisite(info.name, index, *requirement, &mut walk)?;
+                    }
+                }
+                _ => {
+                    let info = declaration.info();
+                    let value = match declaration {
+                        Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } => Some(*val),
+                        _ => None,
+                    };
+                    self.collect_dependency_terms(info.name, index, std::iter::once(info.ty).chain(value), &mut walk)?;
+                }
+            }
+            let owner = owners[index];
+            graph[owner].extend(walk.dependencies.drain(..).map(|dep| owners[dep]).filter(|&dep| dep != owner));
+        }
+
+        let mut dependents = vec![Vec::new(); graph.len()];
+        let mut remaining = Vec::with_capacity(graph.len());
+        let mut order = Vec::new();
+        for (unit, edges) in graph.iter_mut().enumerate() {
+            edges.sort_unstable();
+            edges.dedup();
+            remaining.push(edges.len());
+            if edges.is_empty() {
+                order.push(unit);
+            }
+            for &dependency in edges.iter() {
+                dependents[dependency].push(unit);
+            }
+        }
+        let mut next = 0;
+        while let Some(&unit) = order.get(next) {
+            for &dependent in &dependents[unit] {
+                remaining[dependent] -= 1;
+                if remaining[dependent] == 0 {
+                    order.push(dependent);
+                }
+            }
+            next += 1;
+        }
+        if order.len() != graph.len() {
+            return Err("invalid export dependency: cycle between installation units".into());
+        }
+        Ok(InstallationPlan { members, owners, dependencies: graph, dependents, order })
+    }
+
+    fn collect_dependency_terms(
+        &self, declaration: NamePtr<'a>, limit: usize, roots: impl IntoIterator<Item = ExprPtr<'a>>,
+        walk: &mut DependencyWalk<'a, '_>,
+    ) -> Result<(), String> {
+        let prerequisites = walk.prerequisites;
+        walk.pending.extend(roots);
+        while let Some(ptr) = walk.pending.pop() {
+            // Within one block the permitted prefix grows from types to computation rules.
+            if std::mem::replace(&mut walk.seen_in[ptr.idx()], walk.stamp) == walk.stamp {
+                continue;
+            }
+            let expr = self.dag.exprs[ptr.idx()];
+            if let Expr::Const { name, .. } | Expr::Proj { ty_name: name, .. } = expr {
+                self.record_dependency(declaration, limit, name, walk)?;
+            }
+            for requirement in prerequisites.for_expr(expr) {
+                self.record_prerequisite(declaration, limit, requirement, walk)?;
+            }
+            push_expr_children(expr, &mut walk.pending);
+        }
+        Ok(())
+    }
+
+    fn record_dependency(
+        &self, declaration: NamePtr<'a>, limit: usize, name: NamePtr<'a>, walk: &mut DependencyWalk<'a, '_>,
+    ) -> Result<(), String> {
+        let Some(index) = self.declars.get_index_of(&name).filter(|&index| index < limit) else {
+            return Err(format!("invalid export dependency: '{}' references '{}' before it is declared",
+                               self.name_to_string(declaration), self.name_to_string(name)));
+        };
+        walk.dependencies.push(index);
+        Ok(())
+    }
+
+    fn record_prerequisite(
+        &self, declaration: NamePtr<'a>, limit: usize, requirement: Requirement<'a>,
+        walk: &mut DependencyWalk<'a, '_>,
+    ) -> Result<(), String> {
+        let error = || format!("invalid export dependency: '{}' requires earlier kernel prerequisite '{}'",
+                              self.name_to_string(declaration), requirement.label);
+        let (index, _, entry) = requirement.name.and_then(|name| self.declars.get_full(&name))
+            .filter(|(index, _, _)| *index < limit).ok_or_else(error)?;
+        walk.dependencies.push(index);
+        if requirement.constructors {
+            if let Declar::Inductive(ind) = entry {
+                for &name in &*ind.all_ctor_names {
+                    self.record_dependency(declaration, limit, name, walk)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn num_loose_bvars(&self, e: ExprPtr<'a>) -> u16 {
         self.dag.exprs.get_index(e.idx()).unwrap().num_loose_bvars()
     }
 
     fn has_fvars(&self, e: ExprPtr<'a>) -> bool { self.dag.exprs.get_index(e.idx()).unwrap().has_fvars() }
 
-    fn get_name_ptr(&self, idx: u32) -> NamePtr<'a> {
-        let out = crate::util::Ptr::from(DagMarker::ExportFile, idx as usize);
-        assert!((idx as usize) < self.dag.names.len());
-        out
+    fn get_name_ptr(&self, idx: u32) -> Result<NamePtr<'a>, String> {
+        if idx as usize >= self.dag.names.len() {
+            return Err(format!("name index {idx} must refer to an earlier name"));
+        }
+        Ok(NamePtr::from(DagMarker::ExportFile, idx as usize))
     }
 
-    fn get_level_ptr(&self, idx: u32) -> LevelPtr<'a> {
-        let out = crate::util::Ptr::from(DagMarker::ExportFile, idx as usize);
-        assert!((idx as usize) < self.dag.levels.len(), "level back-reference {} must refer to an earlier level", idx);
-        out
-    }
-    fn get_names(&self, idxs: &[u32]) -> Vec<NamePtr<'a>> {
-        let mut names = Vec::new();
-        for idx in idxs.iter().copied() {
-            assert!(self.dag.names.get_index(idx as usize).is_some());
-            names.push(NamePtr::from(DagMarker::ExportFile, idx as usize));
+    fn get_level_ptr(&self, idx: u32) -> Result<LevelPtr<'a>, String> {
+        if idx as usize >= self.dag.levels.len() {
+            return Err(format!("level index {idx} must refer to an earlier level"));
         }
-        names
+        Ok(LevelPtr::from(DagMarker::ExportFile, idx as usize))
     }
 
-    fn get_uparams_ptr(&mut self, name_idxs: &[u32]) -> LevelsPtr<'a> {
-        let mut levels = Vec::new();
-        for name_idx in name_idxs.iter().copied() {
-            let name_ptr = self.get_name_ptr(name_idx);
-            let hash = hash64!(crate::level::PARAM_HASH, name_ptr);
-            // Has to already exist
-            match self.dag.levels.get_index_of(&Level::Param(name_ptr, hash)) {
-                Some(idx) => {
-                    levels.push(LevelPtr::from(DagMarker::ExportFile, idx as usize));
-                }
-                None => {
-                    panic!("universe parameter {:?} must already exist as a in export file", self.name_to_string(name_ptr))
-                }
-            }
-        }
-        LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0)
+    fn get_names(&self, idxs: &[u32]) -> Result<Vec<NamePtr<'a>>, String> {
+        idxs.iter().map(|&idx| self.get_name_ptr(idx)).collect()
     }
 
-    fn get_levels_ptr(&mut self, idxs: &[u32]) -> LevelsPtr<'a> {
-        let mut levels = Vec::new();
-        for idx in idxs.iter().copied() {
-            levels.push(self.get_level_ptr(idx));
+    fn get_uparams_ptr(&mut self, name_idxs: &[u32]) -> Result<LevelsPtr<'a>, String> {
+        let mut levels = Vec::with_capacity(name_idxs.len());
+        for &name_idx in name_idxs {
+            let name = self.get_name_ptr(name_idx)?;
+            let hash = hash64!(crate::level::PARAM_HASH, name);
+            let idx = self.dag.levels.get_index_of(&Level::Param(name, hash))
+                .ok_or_else(|| format!("missing universe parameter {}", self.name_to_string(name)))?;
+            levels.push(LevelPtr::from(DagMarker::ExportFile, idx));
         }
-        LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0)
+        Ok(LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0))
+    }
+
+    fn get_levels_ptr(&mut self, idxs: &[u32]) -> Result<LevelsPtr<'a>, String> {
+        let levels: Vec<_> = idxs.iter().map(|&idx| self.get_level_ptr(idx)).collect::<Result<_, _>>()?;
+        Ok(LevelsPtr::from(DagMarker::ExportFile, self.dag.uparams.insert_full(Arc::from(levels)).0))
     }
 
     /// Check ownership before flattening a block into the declaration map. The
@@ -535,16 +776,20 @@ impl<'a, R: BufRead> Parser<'a, R> {
         ctors: &[Constructor],
         recs: &[Recursor],
     ) -> Result<(), Box<dyn Error>> {
-        fn same_names(names: &[u32], expected: &FxHashSet<u32>) -> bool {
-            names.len() == expected.len() && names.iter().copied().collect::<FxHashSet<_>>() == *expected
-        }
+        let type_order: Vec<_> = types.iter().map(|ty| ty.name).collect();
 
         let error = |message: String| -> Box<dyn Error> {
             format!("invalid inductive block at line {}: {}", self.line_num + 1, message).into()
         };
-        if types.is_empty() {
-            return Err(error("expected at least one inductive type".to_owned()))
+        let Some(root) = types.first() else {
+            return Err(error("expected at least one inductive type".to_owned()));
+        };
+        if recs.len() != types.len() + usize::from(root.num_nested) {
+            return Err(error("missing or extra recursors".to_owned()));
         }
+        let base_recursors = types.iter().map(|ty| Ok((self.get_name_ptr(ty.name)?, ty)))
+            .collect::<Result<FxHashMap<_, _>, String>>()?;
+        let root_name = self.get_name_ptr(root.name)?;
 
         let mut member_names = new_fx_hash_set();
         for name in types.iter().map(|t| t.name)
@@ -556,10 +801,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
             }
         }
 
-        let type_names = types.iter().map(|t| t.name).collect::<FxHashSet<_>>();
         let mut ctors_by_type = new_fx_hash_map();
         for ctor in ctors {
-            if !type_names.contains(&ctor.induct) {
+            if !type_order.contains(&ctor.induct) {
                 return Err(error(format!("constructor {} must belong to an inductive in the same block", ctor.name)))
             }
             ctors_by_type.entry(ctor.induct).or_insert_with(new_fx_hash_set).insert(ctor.name);
@@ -567,61 +811,194 @@ impl<'a, R: BufRead> Parser<'a, R> {
 
         let empty = new_fx_hash_set();
         for ty in types {
-            if !same_names(&ty.all, &type_names) {
-                return Err(error(format!("inductive {} must list exactly the block's types without duplicates", ty.name)))
+            if ty.all != type_order {
+                return Err(error(format!("invalid metadata for inductive type {}", ty.name)));
             }
             let expected_ctors = ctors_by_type.get(&ty.name).unwrap_or(&empty);
-            if !same_names(&ty.ctors, expected_ctors) {
+            if ty.ctors.len() != expected_ctors.len()
+                || ty.ctors.iter().copied().collect::<FxHashSet<_>>() != *expected_ctors
+            {
                 return Err(error(format!("inductive {} must list exactly its constructors in this block without duplicates", ty.name)))
             }
         }
 
+        let mut auxiliary_owners = new_fx_hash_set();
         for rec in recs {
-            if !same_names(&rec.all, &type_names) {
-                return Err(error(format!("recursor {} must list exactly the block's types without duplicates", rec.name)))
+            if rec.all != type_order {
+                return Err(error(format!("invalid metadata for recursor {}", rec.name)))
             }
-            // Rule constructors may belong to earlier container types for a
-            // nested inductive. Reconstruction validates those associations.
+            let name = self.get_name_ptr(rec.name)?;
+            let Name::Str(prefix, suffix, _) = self.dag.names[name.idx()] else {
+                return Err(error("invalid recursor name".to_owned()));
+            };
+            let suffix = self.dag.strings[suffix.idx()].as_ref();
+            let base = if suffix == "rec" { base_recursors.get(&prefix) } else { None };
+            let nested = prefix == root_name && suffix.strip_prefix("rec_")
+                .and_then(|index| index.parse::<u16>().ok().filter(|i| i.to_string() == index))
+                .is_some_and(|i| i != 0 && i <= root.num_nested);
+            let owner = self.recursor_major_type(rec)?
+                .ok_or_else(|| error(format!("invalid major premise for {}", self.name_to_string(name))))?;
+            let mut expected = if let Some(ty) = base {
+                if owner != prefix {
+                    return Err(error(format!("invalid base recursor owner {} for {}", self.name_to_string(owner),
+                                             self.name_to_string(name))));
+                }
+                ty.ctors.iter().map(|&idx| self.get_name_ptr(idx)).collect::<Result<FxHashSet<_>, _>>()?
+            } else if nested {
+                if base_recursors.contains_key(&owner) {
+                    return Err(error("auxiliary recursor must name an earlier container".into()));
+                }
+                let Some(Declar::Inductive(ind)) = self.declars.get(&owner) else {
+                    return Err(error(format!("missing recursor container {}", self.name_to_string(owner))));
+                };
+                auxiliary_owners.insert(owner);
+                for name in &*ind.all_ctor_names {
+                    if !matches!(self.declars.get(name), Some(Declar::Constructor(ctor)) if ctor.inductive_name == owner) {
+                        return Err(error(format!("invalid container constructor {}", self.name_to_string(*name))));
+                    }
+                }
+                ind.all_ctor_names.iter().copied().collect()
+            } else {
+                return Err(error(format!("unexpected recursor {}", self.name_to_string(name))));
+            };
+            for rule in &rec.rules {
+                let ctor = self.get_name_ptr(rule.ctor)?;
+                if !expected.remove(&ctor) {
+                    return Err(error(format!("invalid rule constructor {} for {}", self.name_to_string(ctor),
+                                             self.name_to_string(name))));
+                }
+            }
+            if !expected.is_empty() {
+                return Err(error(format!("missing recursor rules for {}", self.name_to_string(name))));
+            }
         }
-        Ok(())
+        self.check_auxiliary_owners(ctors, root.num_params, auxiliary_owners).map_err(error)
     }
 
-    fn get_expr_ptr(&self, idx: u32) -> ExprPtr<'a> {
-        let out = crate::util::Ptr::from(DagMarker::ExportFile, idx as usize);
-        assert!((idx as usize) < self.dag.exprs.len());
-        out
+    fn check_auxiliary_owners(
+        &self,
+        ctors: &[Constructor],
+        num_params: u16,
+        mut needed: FxHashSet<NamePtr<'a>>,
+    ) -> Result<(), String> {
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for ctor in ctors {
+            self.push_constructor_fields(self.get_expr_ptr(ctor.ty)?, num_params, &mut pending);
+        }
+        let mut checked_exprs = new_fx_hash_set();
+        let mut reached = new_fx_hash_set();
+        while let Some(ptr) = pending.pop() {
+            if !checked_exprs.insert(ptr) {
+                continue;
+            }
+            let expr = self.dag.exprs[ptr.idx()];
+            if let Expr::Const { name, .. } = expr {
+                if let Some(Declar::Inductive(ind)) = self.declars.get(&name) {
+                    for &member in &*ind.all_ind_names {
+                        if !reached.insert(member) {
+                            continue;
+                        }
+                        needed.remove(&member);
+                        if needed.is_empty() {
+                            return Ok(());
+                        }
+                        let Some(Declar::Inductive(member)) = self.declars.get(&member) else {
+                            return Err("missing mutual member of an earlier container".into());
+                        };
+                        // Specialization substitutes terms from field expressions already visited
+                        // here. Only names in these earlier constructor fields can add new owners.
+                        for name in &*member.all_ctor_names {
+                            let Some(Declar::Constructor(ctor)) = self.declars.get(name) else {
+                                return Err("missing constructor of an earlier container".into());
+                            };
+                            self.push_constructor_fields(ctor.info.ty, member.num_params, &mut pending);
+                        }
+                    }
+                }
+            }
+            push_expr_children(expr, &mut pending);
+        }
+        let name = needed.into_iter().min_by_key(|name| name.idx())
+            .ok_or("missing unchecked auxiliary recursor owner")?;
+        Err(format!("auxiliary recursor owner {} does not occur in the constructor field closure",
+                    self.name_to_string(name)))
+    }
+
+    fn push_constructor_fields(&self, mut ty: ExprPtr<'a>, mut num_params: u16, fields: &mut Vec<ExprPtr<'a>>) {
+        while let Expr::Pi { binder_type, body, .. } = self.dag.exprs[ty.idx()] {
+            if num_params == 0 {
+                fields.push(binder_type);
+            } else {
+                num_params -= 1;
+            }
+            ty = body;
+        }
+    }
+
+    fn recursor_major_type(&self, rec: &Recursor) -> Result<Option<NamePtr<'a>>, String> {
+        let index = usize::from(rec.num_params) + usize::from(rec.num_motives)
+            + usize::from(rec.num_minors) + usize::from(rec.num_indices);
+        let mut ty = self.get_expr_ptr(rec.ty)?;
+        for _ in 0..index {
+            let Expr::Pi { body, .. } = self.dag.exprs[ty.idx()] else { return Ok(None) };
+            ty = body;
+        }
+        let Expr::Pi { binder_type, .. } = self.dag.exprs[ty.idx()] else { return Ok(None) };
+        let mut head = binder_type;
+        while let Expr::App { fun, .. } = self.dag.exprs[head.idx()] {
+            head = fun;
+        }
+        match self.dag.exprs[head.idx()] {
+            Expr::Const { name, .. } => Ok(Some(name)),
+            _ => Ok(None),
+        }
+    }
+
+    fn get_expr_ptr(&self, idx: u32) -> Result<ExprPtr<'a>, String> {
+        if idx as usize >= self.dag.exprs.len() {
+            return Err(format!("expression index {idx} must refer to an earlier expression"));
+        }
+        Ok(ExprPtr::from(DagMarker::ExportFile, idx as usize))
     }
 
     // Used for the axiom whitelist feature.
-    fn name_to_string(&self, n: NamePtr<'a>) -> String {
-        match self.dag.names.get_index(n.idx()).copied().unwrap() {
-            Name::Anon => String::new(),
-            Name::Str(pfx, sfx, _) => {
-                let mut s = self.name_to_string(pfx);
-                if !s.is_empty() {
-                    s.push('.');
+    fn name_to_string(&self, mut name: NamePtr<'a>) -> String {
+        let mut parts = Vec::new();
+        loop {
+            match self.dag.names[name.idx()] {
+                Name::Anon => break,
+                Name::Str(prefix, suffix, _) => {
+                    parts.push(self.dag.strings[suffix.idx()].to_string());
+                    name = prefix;
                 }
-                s + self.dag.strings.get_index(sfx.idx()).unwrap()
-            }
-            Name::Num(pfx, sfx, _) => {
-                let mut s = self.name_to_string(pfx);
-                if !s.is_empty() {
-                    s.push('.');
+                Name::Num(prefix, suffix, _) => {
+                    parts.push(suffix.to_string());
+                    name = prefix;
                 }
-                s + format!("{}", sfx).as_str()
             }
         }
+        parts.reverse();
+        parts.join(".")
     }
 
-    fn go1(&mut self, line: &str) -> Result<(), Box<dyn Error>> {
+    fn go1(&mut self, line: &str, strict_header: bool) -> Result<(), Box<dyn Error>> {
         use ExportJsonVal::*;
+        if strict_header {
+            serde_json::from_str::<ReportingBody>(line)?;
+        }
         let ExportJsonObject {val, i: assigned_idx} = serde_json::from_str::<ExportJsonObject>(line)?;
         match val {
             Metadata(json_val) => {
+                if strict_header {
+                    return Err("Duplicate export metadata header".into());
+                }
                 let _ = check_semver(&json_val)?;
             }
             NameStr {pre, str} => {
-                let pfx = self.get_name_ptr(pre);
+                let pfx = self.get_name_ptr(pre)?;
                 let sfx = StringPtr::from(
                     DagMarker::ExportFile, 
                     self.dag.strings.insert_full(std::borrow::Cow::Owned(str.to_string())).0
@@ -631,16 +1008,16 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     let hash = hash64!(crate::name::STR_HASH, pfx, sfx);
                     self.dag.names.insert_full(Name::Str(pfx, sfx, hash))
                 };
-                assigned_idx.unwrap().assert_in(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::In)?;
             }
             NameNum {pre, i} => {
-                let pfx = self.get_name_ptr(pre);
+                let pfx = self.get_name_ptr(pre)?;
                 let sfx = i as u64;
                 let insert_result = {
                     let hash = hash64!(crate::name::NUM_HASH, pfx, sfx);
                     self.dag.names.insert_full(Name::Num(pfx, sfx, hash))
                 };
-                assigned_idx.unwrap().assert_in(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::In)?;
             }
             NatLit(big_uint) => {
                 if !self.config.nat_extension {
@@ -648,7 +1025,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         format!("Nat lit extension disallowed by checker execution config, but export file contains a nat literal {:?}", line)
                     ))
                 }
-                let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().unwrap().insert_full(big_uint).0);
+                let num_ptr = BigUintPtr::from(DagMarker::ExportFile, self.dag.bignums.as_mut().ok_or("natural literals are disabled")?.insert_full(big_uint).0);
                 let insert_result = {
                     let hash = hash64!(crate::expr::NAT_LIT_HASH, num_ptr);
                     self.dag.exprs.insert_full(Expr::NatLit { ptr: num_ptr, hash })
@@ -658,7 +1035,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         format!("Nat lit extension disallowed by checker execution config, found {:?}", line)
                     ))
                 }
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             StrLit(cow_str) => {
                 if !self.config.string_extension {
@@ -675,85 +1052,87 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     let hash = hash64!(crate::expr::STRING_LIT_HASH, string_ptr);
                     self.dag.exprs.insert_full(Expr::StringLit { ptr: string_ptr, hash })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             LevelSucc(l) => {
-                let l = self.get_level_ptr(l);
+                let l = self.get_level_ptr(l)?;
                 let insert_result = {
                     let hash = hash64!(crate::level::SUCC_HASH, l);
                     self.dag.levels.insert_full(Level::Succ(l, hash))
                 };
-                assigned_idx.unwrap().assert_il(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Il)?;
             }
             LevelMax([l, r]) => {
-                let l = self.get_level_ptr(l);
-                let r = self.get_level_ptr(r);
+                let l = self.get_level_ptr(l)?;
+                let r = self.get_level_ptr(r)?;
                 let insert_result = {
                     let hash = hash64!(crate::level::MAX_HASH, l, r);
                     self.dag.levels.insert_full(Level::Max(l, r, hash))
                 };
-                assigned_idx.unwrap().assert_il(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Il)?;
             }
             LevelIMax([l, r]) => {
-                let l = self.get_level_ptr(l);
-                let r = self.get_level_ptr(r);
+                let l = self.get_level_ptr(l)?;
+                let r = self.get_level_ptr(r)?;
                 let insert_result = {
                     let hash = hash64!(crate::level::IMAX_HASH, l, r);
                     self.dag.levels.insert_full(Level::IMax(l, r, hash))
                 };
-                assigned_idx.unwrap().assert_il(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Il)?;
             }
             LevelParam(var_idx) => {
-                 let n = self.get_name_ptr(var_idx);
+                 let n = self.get_name_ptr(var_idx)?;
                  let insert_result = {
                      let hash = hash64!(crate::level::PARAM_HASH, n);
                      self.dag.levels.insert_full(Level::Param(n, hash))
                  };
-                assigned_idx.unwrap().assert_il(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Il)?;
             }
             ExprSort(level) => {
-                let level = self.get_level_ptr(level);
+                let level = self.get_level_ptr(level)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::SORT_HASH, level);
                     self.dag.exprs.insert_full(Expr::Sort { level, hash })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprMData {..} => {
-                eprintln!("Expr.mdata not supported");
-                std::process::exit(2);
+                return Err("Expr.mdata not supported".into());
             }
             ExprConst {name, levels} => {
-                let name = self.get_name_ptr(name);
-                let levels = self.get_levels_ptr(&levels);
+                let name = self.get_name_ptr(name)?;
+                let levels = self.get_levels_ptr(&levels)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::CONST_HASH, name, levels);
                     self.dag.exprs.insert_full(Expr::Const { name, levels, hash })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprApp {fun, arg} => {
-                let fun = self.get_expr_ptr(fun);
-                let arg = self.get_expr_ptr(arg);
+                let fun = self.get_expr_ptr(fun)?;
+                let arg = self.get_expr_ptr(arg)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::APP_HASH, fun, arg);
                     let num_bvars = self.num_loose_bvars(fun).max(self.num_loose_bvars(arg));
                     let locals = self.has_fvars(fun) || self.has_fvars(arg);
                     self.dag.exprs.insert_full(Expr::App { fun, arg, num_loose_bvars: num_bvars, has_fvars: locals, hash })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprBVar(dbj_idx) => {
+                if dbj_idx == u16::MAX {
+                    return Err("bound-variable index exceeds the supported depth".into());
+                }
                 let insert_result = {
                     let hash = hash64!(crate::expr::VAR_HASH, dbj_idx);
                     self.dag.exprs.insert_full(Expr::Var { dbj_idx, hash })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprLambda {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
-                let binder_type = self.get_expr_ptr(binder_type);
-                let body = self.get_expr_ptr(body);
+                let binder_name = self.get_name_ptr(binder_name)?;
+                let binder_type = self.get_expr_ptr(binder_type)?;
+                let body = self.get_expr_ptr(body)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::LAMBDA_HASH, binder_name, binder_info, binder_type, body);
                     let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
@@ -768,12 +1147,12 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         hash,
                     })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprPi {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
-                let binder_type = self.get_expr_ptr(binder_type);
-                let body = self.get_expr_ptr(body);
+                let binder_name = self.get_name_ptr(binder_name)?;
+                let binder_type = self.get_expr_ptr(binder_type)?;
+                let body = self.get_expr_ptr(body)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::PI_HASH, binder_name, binder_info, binder_type, body);
                     let num_bvars = self.num_loose_bvars(binder_type).max(self.num_loose_bvars(body).saturating_sub(1));
@@ -788,13 +1167,13 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         hash,
                     })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprLet {name, ty, value, body, nondep} => {
-                let binder_name = self.get_name_ptr(name);
-                let binder_type = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let body = self.get_expr_ptr(body);
+                let binder_name = self.get_name_ptr(name)?;
+                let binder_type = self.get_expr_ptr(ty)?;
+                let val = self.get_expr_ptr(value)?;
+                let body = self.get_expr_ptr(body)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::LET_HASH, binder_name, binder_type, val, body, nondep);
                     let num_bvars = self
@@ -812,11 +1191,11 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         nondep
                     })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             ExprProj {type_name, idx, structure: struct_} => {
-                let ty_name = self.get_name_ptr(type_name);
-                let structure = self.get_expr_ptr(struct_);
+                let ty_name = self.get_name_ptr(type_name)?;
+                let structure = self.get_expr_ptr(struct_)?;
                 let insert_result = {
                     let hash = hash64!(crate::expr::PROJ_HASH, ty_name, idx, structure);
                     let num_bvars = self.num_loose_bvars(structure);
@@ -830,21 +1209,21 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         hash,
                     })
                 };
-                assigned_idx.unwrap().assert_ie(insert_result);
+                BackRef::check(assigned_idx, insert_result, BackRef::Ie)?;
             }
             Axiom {name, ty, uparams, is_unsafe} => {
                 if is_unsafe {
-                    eprintln!("unsafe axioms not supported");
-                    std::process::exit(2);
+                    return Err("unsafe axioms not supported".into());
                 }
-                assert!(!is_unsafe);
-                let name = self.get_name_ptr(name);
-                let uparams = self.get_uparams_ptr(&uparams);
-                let ty = self.get_expr_ptr(ty);
+                let name = self.get_name_ptr(name)?;
+                let uparams = self.get_uparams_ptr(&uparams)?;
+                let ty = self.get_expr_ptr(ty)?;
                 let info = DeclarInfo { name, ty, uparams };
                 let axiom = Declar::Axiom { info };
                 if self.axiom_permitted(name) {
-                    assert!(self.declars.insert(name, axiom).is_none());
+                    if self.declars.insert(name, axiom).is_some() {
+                        return Err("duplicate declaration".into());
+                    }
                 } else {
                     let name_string = self.name_to_string(name);
                     if self.config.unpermitted_axiom_hard_error {
@@ -854,81 +1233,104 @@ impl<'a, R: BufRead> Parser<'a, R> {
                     }
                 }
             }
-            Defn {name, ty, uparams, value, hint, safety} => {
+            Defn {name, ty, uparams, value, hint, safety, all} => {
+                for index in all { self.get_name_ptr(index)?; }
                 if matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial) {
-                    eprintln!("unsafe and partial definitions not supported; found {:?}", safety);
-                    std::process::exit(2);
+                    return Err(format!("unsafe and partial definitions not supported; found {:?}", safety).into());
                 }
-                assert!(!matches!(safety, DefinitionSafety::Unsafe | DefinitionSafety::Partial));
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
+                let name = self.get_name_ptr(name)?;
+                let ty = self.get_expr_ptr(ty)?;
+                let val = self.get_expr_ptr(value)?;
+                let uparams = self.get_uparams_ptr(&uparams)?;
                 let info = DeclarInfo { name, ty, uparams };
                 let definition = Declar::Definition { info, val, hint };
-                assert!(self.declars.insert(name, definition).is_none());
+                if self.declars.insert(name, definition).is_some() {
+                    return Err("duplicate declaration".into());
+                }
             }
-            Thm {name, ty, uparams, value} => {
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
+            Thm {name, ty, uparams, value, all} => {
+                for index in all { self.get_name_ptr(index)?; }
+                let name = self.get_name_ptr(name)?;
+                let ty = self.get_expr_ptr(ty)?;
+                let val = self.get_expr_ptr(value)?;
+                let uparams = self.get_uparams_ptr(&uparams)?;
                 let info = DeclarInfo { name, ty, uparams };
                 let theorem = Declar::Theorem { info, val };
-                assert!(self.declars.insert(name, theorem).is_none());
-            }
-            Opaque {name, ty, uparams, value, is_unsafe} => {
-                if is_unsafe {
-                    eprintln!("unsafe opaques not supported");
-                    std::process::exit(2);
+                if self.declars.insert(name, theorem).is_some() {
+                    return Err("duplicate declaration".into());
                 }
-                assert!(!is_unsafe);
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let val = self.get_expr_ptr(value);
-                let uparams = self.get_uparams_ptr(&uparams);
+            }
+            Opaque {name, ty, uparams, value, is_unsafe, all} => {
+                for index in all { self.get_name_ptr(index)?; }
+                if is_unsafe {
+                    return Err("unsafe opaques not supported".into());
+                }
+                let name = self.get_name_ptr(name)?;
+                let ty = self.get_expr_ptr(ty)?;
+                let val = self.get_expr_ptr(value)?;
+                let uparams = self.get_uparams_ptr(&uparams)?;
                 let info = DeclarInfo { name, ty, uparams };
                 let definition = Declar::Opaque { info, val };
-                assert!(self.declars.insert(name, definition).is_none());
+                if self.declars.insert(name, definition).is_some() {
+                    return Err("duplicate declaration".into());
+                }
             }
-            Quot {name, ty, uparams, ..} => {
-                let name = self.get_name_ptr(name);
-                let ty = self.get_expr_ptr(ty);
-                let uparams = self.get_uparams_ptr(&uparams);
+            Quot {name, ty, uparams, kind} => {
+                let name = self.get_name_ptr(name)?;
+                let expected = match kind {
+                    QuotKind::Ty => "Quot",
+                    QuotKind::Ctor => "Quot.mk",
+                    QuotKind::Lift => "Quot.lift",
+                    QuotKind::Ind => "Quot.ind",
+                };
+                if self.name_to_string(name) != expected {
+                    self.derived_metadata_mismatches.insert(name, "quotient kind differs");
+                }
+                let ty = self.get_expr_ptr(ty)?;
+                let uparams = self.get_uparams_ptr(&uparams)?;
                 let info = DeclarInfo { name, ty, uparams };
                 let quot = Declar::Quot { info };
-                assert!(self.declars.insert(name, quot).is_none());
+                if self.declars.insert(name, quot).is_some() {
+                    return Err(format!("Duplicate quotient declaration {expected}").into());
+                }
             }
             Inductive {ind_vals, ctor_vals, rec_vals} => {
                 self.check_inductive_block(&ind_vals, &ctor_vals, &rec_vals)?;
                 let block_start = self.declars.len();
                 let block_size = ind_vals.len() + ctor_vals.len() + rec_vals.len();
-                for IndInfo {name, ty, uparams, all, ctors, is_rec, num_nested, num_params, num_indices, is_unsafe, ..} in ind_vals {
-                    assert!(!is_unsafe);
-                    let name = self.get_name_ptr(name);
+                for IndInfo {name, ty, uparams, all, ctors, is_rec, is_reflexive, num_nested, num_params, num_indices, is_unsafe} in ind_vals {
+                    let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "inductive safety flag differs");
+                    }
                     self.mutual_block_sizes.insert(name, (block_start, block_size));
-                    let uparams = self.get_uparams_ptr(&uparams);
-                    let ty = self.get_expr_ptr(ty);
-                    let all_ind_names =  Arc::from(self.get_names(&all)); 
-                    let all_ctor_names = Arc::from(self.get_names(&ctors)); 
+                    let uparams = self.get_uparams_ptr(&uparams)?;
+                    let ty = self.get_expr_ptr(ty)?;
+                    let all_ind_names = Arc::from(self.get_names(&all)?);
+                    let all_ctor_names = Arc::from(self.get_names(&ctors)?);
                     let inductive = Declar::Inductive(InductiveData {
                         info: DeclarInfo { name, uparams, ty },
                         is_recursive: is_rec,
-                        is_nested: num_nested > 0,
+                        num_nested: usize::from(num_nested),
+                        is_reflexive,
                         num_params,
                         num_indices,
                         all_ind_names,
                         all_ctor_names,
                     });
-                    assert!(self.declars.insert(name, inductive).is_none());
+                    if self.declars.insert(name, inductive).is_some() {
+                        return Err("Duplicate inductive declaration".into());
+                    }
                 }
-                for Constructor {name, uparams, ty, is_unsafe, induct, cidx, num_params, num_fields, ..}  in ctor_vals {
-                    assert!(!is_unsafe);
-                    let name = self.get_name_ptr(name);
-                    let ty = self.get_expr_ptr(ty);
-                    let uparams = self.get_uparams_ptr(&uparams);
+                for Constructor {name, uparams, ty, induct, cidx, num_params, num_fields, is_unsafe} in ctor_vals {
+                    let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "constructor safety flag differs");
+                    }
+                    let ty = self.get_expr_ptr(ty)?;
+                    let uparams = self.get_uparams_ptr(&uparams)?;
                     let info = DeclarInfo { name, ty, uparams };
-                    let parent_inductive = self.get_name_ptr(induct);
+                    let parent_inductive = self.get_name_ptr(induct)?;
                     let ctor_idx = cidx;
                     let ctor = Declar::Constructor(ConstructorData {
                         info,
@@ -937,22 +1339,26 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         num_params,
                         num_fields,
                     });
-                    assert!(self.declars.insert(name, ctor).is_none());
+                    if self.declars.insert(name, ctor).is_some() {
+                        return Err("Duplicate constructor declaration".into());
+                    }
                 }
-                for Recursor {name, uparams, ty, rules, is_unsafe, num_params, num_indices, num_motives, num_minors, k, all, ..} in rec_vals {
-                    assert!(!is_unsafe);
-                    let name = self.get_name_ptr(name);
-                    let ty = self.get_expr_ptr(ty);
-                    let uparams = self.get_uparams_ptr(&uparams);
+                for Recursor {name, uparams, ty, rules, num_params, num_indices, num_motives, num_minors, k, all, is_unsafe} in rec_vals {
+                    let name = self.get_name_ptr(name)?;
+                    if is_unsafe {
+                        self.derived_metadata_mismatches.insert(name, "recursor safety flag differs");
+                    }
+                    let ty = self.get_expr_ptr(ty)?;
+                    let uparams = self.get_uparams_ptr(&uparams)?;
                     let info = DeclarInfo { name, ty, uparams };
-                    let rules = rules.into_iter().map(|RecursorRule {rhs, ctor, nfields}| 
-                        crate::env::RecRule {
-                            val: self.get_expr_ptr(rhs),
-                            ctor_name: self.get_name_ptr(ctor),
+                    let rules = rules.into_iter().map(|RecursorRule {rhs, ctor, nfields}|
+                        Ok(crate::env::RecRule {
+                            val: self.get_expr_ptr(rhs)?,
+                            ctor_name: self.get_name_ptr(ctor)?,
                             ctor_telescope_size_wo_params: nfields
-                        }
-                    ).collect::<Vec<_>>();
-                    let all_inductives = self.get_names(&all);
+                        })
+                    ).collect::<Result<Vec<_>, String>>()?;
+                    let all_inductives = self.get_names(&all)?;
                     let recursor = Declar::Recursor(RecursorData {
                         info,
                         all_inductives: Arc::from(all_inductives),
@@ -963,11 +1369,26 @@ impl<'a, R: BufRead> Parser<'a, R> {
                         rec_rules: Arc::from(rules),
                         is_k: k,
                     });
-                    assert!(self.declars.insert(name, recursor).is_none())
+                    if self.declars.insert(name, recursor).is_some() {
+                        return Err("Duplicate recursor declaration".into());
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn push_expr_children<'a>(expr: Expr<'a>, pending: &mut Vec<ExprPtr<'a>>) {
+    match expr {
+        Expr::App { fun, arg, .. } => pending.extend([arg, fun]),
+        Expr::Pi { binder_type, body, .. } | Expr::Lambda { binder_type, body, .. } =>
+            pending.extend([body, binder_type]),
+        Expr::Let { binder_type, val, body, .. } => pending.extend([body, val, binder_type]),
+        Expr::Proj { structure, .. } => pending.push(structure),
+        Expr::Local { binder_type, .. } => pending.push(binder_type),
+        Expr::Const { .. } | Expr::Sort { .. } | Expr::Var { .. }
+        | Expr::StringLit { .. } | Expr::NatLit { .. } => (),
     }
 }
 

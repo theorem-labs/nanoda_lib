@@ -184,6 +184,19 @@ fn nat_shl_eq() {
     }
 }
 
+#[test]
+fn nat_pow_handles_results_outside_the_supported_range() {
+    use crate::util::nat_pow;
+
+    let huge = BigUint::one() << 128u32;
+    assert_eq!(nat_pow(BigUint::zero(), &huge), Some(BigUint::zero()));
+    assert_eq!(nat_pow(BigUint::one(), &huge), Some(BigUint::one()));
+    assert_eq!(nat_pow(BigUint::zero(), &BigUint::zero()), Some(BigUint::one()));
+    assert_eq!(nat_pow(BigUint::from(2u8), &BigUint::from(3u8)), Some(BigUint::from(8u8)));
+    assert_eq!(nat_pow(BigUint::from(2u8), &huge), None);
+    assert_eq!(nat_pow(BigUint::from(3u8), &BigUint::from(u64::MAX)), None);
+}
+
 /// Checks that zero shifted left by any count remains zero. The zero shortcut
 /// must run before converting the count to `u64` or constructing the value 2^y,
 /// which can overflow the conversion or require an infeasible allocation.
