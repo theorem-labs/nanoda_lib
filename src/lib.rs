@@ -20,3 +20,5 @@ mod tests;
 pub mod unique_hasher;
 pub mod util;
 mod equiv;
+mod prerequisites;
+mod replay;

@@ -36,38 +36,43 @@ pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 pub(crate) type UniqueHashMap<K, V> = HashMap<K, V, BuildHasherDefault<UniqueHasher>>;
 
-/// An integer pointer to a kernel item, which can be in either the export file's
-/// persistent dag, or the type checking context's temporary dag. The integer pointer
-/// is currently 32 bits, which comfortably accommodates mathlib.
-///
-/// Bit 31 encodes the DagMarker (0 = ExportFile, 1 = TcCtx).
-/// Bits 0-30 hold the index into the appropriate dag.
+/// A 32-bit index into the parsed, reconstructed, or per-checker expression arena.
+/// Parsed pointers use bits 0–30. Temporary pointers use bit 31, with bit 30
+/// distinguishing the shared reconstruction arena from the worker's arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ptr<A> {
     raw: u32,
     ph: PhantomData<A>,
 }
 
-/// Bit 31 set indicates TcCtx; cleared indicates ExportFile.
 const TC_BIT: u32 = 1 << 31;
-/// Mask for the 31-bit index stored in bits 0-30.
-const IDX_MASK: u32 = !TC_BIT;
+const VERIFIED_BIT: u32 = 1 << 30;
 
 impl<A> Ptr<A> {
     pub(crate) fn from(dag_marker: DagMarker, idx: usize) -> Self {
         let idx_u32 = u32::try_from(idx).unwrap();
-        assert!(idx_u32 & TC_BIT == 0, "index {idx} exceeds 31-bit capacity");
-        let tag = match dag_marker {
-            DagMarker::ExportFile => 0,
-            DagMarker::TcCtx => TC_BIT,
+        let (tag, capacity) = match dag_marker {
+            DagMarker::ExportFile => (0, TC_BIT),
+            DagMarker::TcCtx => (TC_BIT, VERIFIED_BIT),
+            DagMarker::Verified => (TC_BIT | VERIFIED_BIT, VERIFIED_BIT),
         };
+        assert!(idx_u32 < capacity, "index {idx} exceeds arena capacity");
         Self { raw: tag | idx_u32, ph: PhantomData }
     }
 
-    pub(crate) fn idx(&self) -> usize { (self.raw & IDX_MASK) as usize }
+    pub(crate) fn idx(&self) -> usize {
+        let mask = if self.raw & TC_BIT == 0 { TC_BIT - 1 } else { VERIFIED_BIT - 1 };
+        (self.raw & mask) as usize
+    }
 
     pub(crate) fn dag_marker(&self) -> DagMarker {
-        if self.raw & TC_BIT == 0 { DagMarker::ExportFile } else { DagMarker::TcCtx }
+        if self.raw & TC_BIT == 0 {
+            DagMarker::ExportFile
+        } else if self.raw & VERIFIED_BIT != 0 {
+            DagMarker::Verified
+        } else {
+            DagMarker::TcCtx
+        }
     }
 
     pub(crate) fn get_hash(&self) -> u64 { self.raw as u64 }
@@ -81,6 +86,7 @@ impl<A> std::hash::Hash for Ptr<A> {
 pub enum DagMarker {
     ExportFile,
     TcCtx,
+    Verified,
 }
 
 pub(crate) type CowStr<'a> = Cow<'a, str>;
@@ -244,7 +250,14 @@ pub struct ExportFile<'p> {
     pub config: Config,
     // Information used for setting EnvLimit during inductive checking.
     pub mutual_block_sizes: FxHashMap<NamePtr<'p>, (usize, usize)>,
-    pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>
+    pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>,
+    pub(crate) prerequisites: crate::prerequisites::Prerequisites<'p>,
+}
+
+pub(crate) struct VerifiedDerived<'a> {
+    pub(crate) dag: &'a LeanDag<'a>,
+    pub(crate) declars: DeclarMap<'a>,
+    pub(crate) unique_counter: u32,
 }
 
 impl<'p> ExportFile<'p> {
@@ -295,6 +308,8 @@ pub struct TcCtx<'t, 'p> {
     /// type checking a declaration. These are dropped once the declaration is verified, since
     /// they are no longer needed.
     pub(crate) dag: &'t mut LeanDag<'t>,
+    verified: Option<&'t VerifiedDerived<'t>>,
+    pub(crate) allocation_arena: DagMarker,
     /// Non-monotonic counter showing the current deBruijn level (which is also the number
     /// of binders that are open above us). When a binder is opened and traversed under, this
     /// counter is incremented. When the binder is closed again, this counter is decremented.
@@ -312,10 +327,41 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         Self { 
             export_file,
             dag: tdag,
+            verified: None,
+            allocation_arena: DagMarker::TcCtx,
             dbj_level_counter: 0u16,
             unique_counter: 0u32,
             expr_cache: ExprCache::new(),
             eager_mode: false
+        }
+    }
+
+    pub(crate) fn new_reconstruction(export: &'t ExportFile<'p>, dag: &'t mut LeanDag<'t>) -> Self {
+        let mut ctx = Self::new(export, dag);
+        ctx.allocation_arena = DagMarker::Verified;
+        ctx
+    }
+
+    pub(crate) fn new_with_verified(
+        export: &'t ExportFile<'p>, dag: &'t mut LeanDag<'t>, verified: &'t VerifiedDerived<'t>,
+    ) -> Self {
+        let mut ctx = Self::new(export, dag);
+        ctx.verified = Some(verified);
+        ctx.unique_counter = verified.unique_counter;
+        ctx
+    }
+
+    pub(crate) fn reset_reconstruction(&mut self) {
+        self.dbj_level_counter = 0;
+        self.expr_cache = ExprCache::new();
+        self.eager_mode = false;
+    }
+
+    fn read_dag(&self, marker: DagMarker) -> &LeanDag<'t> {
+        match marker {
+            DagMarker::ExportFile => &self.export_file.dag,
+            DagMarker::Verified => self.verified.map_or(&*self.dag, |verified| verified.dag),
+            DagMarker::TcCtx => self.dag,
         }
     }
 
@@ -335,6 +381,16 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         f(&mut tc)
     }
 
+    pub(crate) fn with_reconstruction_tc<F, A>(
+        &mut self, verified: &DeclarMap<'t>, extension: Option<&DeclarMap<'t>>,
+        limit: EnvLimit<'p>, f: F,
+    ) -> A
+    where F: FnOnce(&mut TypeChecker<'_, 't, 'p>) -> A {
+        let env = Env::new_w_temp_ext(&self.export_file.declars, extension, &self.export_file.notations, limit)
+            .with_verified_derived(verified);
+        f(&mut TypeChecker::new(self, &env, None))
+    }
+
     pub fn with_pp<F, A>(&mut self, f: F) -> A
     where
         F: FnOnce(&mut PrettyPrinter<'_, 't, 'p>) -> A, {
@@ -342,10 +398,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub fn read_name(&self, p: NamePtr<'t>) -> Name<'t> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => self.export_file.dag.names.get_index(p.idx()).copied().unwrap(),
-            DagMarker::TcCtx => self.dag.names.get_index(p.idx()).copied().unwrap(),
-        }
+        self.read_dag(p.dag_marker()).names.get_index(p.idx()).copied().unwrap()
     }
 
     /// Convenience function for reading two items as a tuple.
@@ -354,10 +407,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub fn read_level(&self, p: LevelPtr<'t>) -> Level<'t> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => self.export_file.dag.levels.get_index(p.idx()).copied().unwrap(),
-            DagMarker::TcCtx => self.dag.levels.get_index(p.idx()).copied().unwrap(),
-        }
+        self.read_dag(p.dag_marker()).levels.get_index(p.idx()).copied().unwrap()
     }
 
     /// Convenience function for reading two items as a tuple.
@@ -366,10 +416,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub fn read_expr(&self, p: ExprPtr<'t>) -> Expr<'t> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => self.export_file.dag.exprs.get_index(p.idx()).copied().unwrap(),
-            DagMarker::TcCtx => self.dag.exprs.get_index(p.idx()).copied().unwrap(),
-        }
+        self.read_dag(p.dag_marker()).exprs.get_index(p.idx()).copied().unwrap()
     }
 
     /// Convenience function for reading two items as a tuple.
@@ -378,24 +425,15 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     }
 
     pub fn read_string(&self, p: StringPtr<'t>) -> &CowStr<'t> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => self.export_file.dag.strings.get_index(p.idx()).unwrap(),
-            DagMarker::TcCtx => self.dag.strings.get_index(p.idx()).unwrap(),
-        }
+        self.read_dag(p.dag_marker()).strings.get_index(p.idx()).unwrap()
     }
 
     pub fn read_bignum(&self, p: BigUintPtr<'t>) -> Option<&BigUint> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => Some(self.export_file.dag.bignums.as_ref()?.get_index(p.idx()).unwrap()),
-            DagMarker::TcCtx => Some(self.dag.bignums.as_ref()?.get_index(p.idx()).unwrap()),
-        }
+        self.read_dag(p.dag_marker()).bignums.as_ref()?.get_index(p.idx())
     }
 
     pub fn read_levels(&self, p: LevelsPtr<'t>) -> Arc<[LevelPtr<'t>]> {
-        match p.dag_marker() {
-            DagMarker::ExportFile => self.export_file.dag.uparams.get_index(p.idx()).cloned().unwrap(),
-            DagMarker::TcCtx => self.dag.uparams.get_index(p.idx()).cloned().unwrap(),
-        }
+        self.read_dag(p.dag_marker()).uparams.get_index(p.idx()).cloned().unwrap()
     }
 
     /// Store a `Name`, getting back a pointer to the allocated item. If the item was
@@ -404,8 +442,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn alloc_name(&mut self, n: Name<'t>) -> NamePtr<'t> {
         if let Some(idx) = self.export_file.dag.names.get_index_of(&n) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.names.get_index_of(&n)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.names.insert_full(n).0)
+            Ptr::from(self.allocation_arena, self.dag.names.insert_full(n).0)
         }
     }
 
@@ -415,8 +455,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn alloc_level(&mut self, l: Level<'t>) -> LevelPtr<'t> {
         if let Some(idx) = self.export_file.dag.levels.get_index_of(&l) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.levels.get_index_of(&l)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.levels.insert_full(l).0)
+            Ptr::from(self.allocation_arena, self.dag.levels.insert_full(l).0)
         }
     }
 
@@ -426,8 +468,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn alloc_expr(&mut self, e: Expr<'t>) -> ExprPtr<'t> {
         if let Some(idx) = self.export_file.dag.exprs.get_index_of(&e) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.exprs.get_index_of(&e)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.exprs.insert_full(e).0)
+            Ptr::from(self.allocation_arena, self.dag.exprs.insert_full(e).0)
         }
     }
 
@@ -437,8 +481,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub(crate) fn alloc_string(&mut self, s: CowStr<'t>) -> StringPtr<'t> {
         if let Some(idx) = self.export_file.dag.strings.get_index_of(&s) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.strings.get_index_of(&s)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.strings.insert_full(s).0)
+            Ptr::from(self.allocation_arena, self.dag.strings.insert_full(s).0)
         }
     }
 
@@ -450,8 +496,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub(crate) fn alloc_bignum(&mut self, n: BigUint) -> Option<BigUintPtr<'t>> {
         if let Some(idx) = self.export_file.dag.bignums.as_ref()?.get_index_of(&n) {
             Some(Ptr::from(DagMarker::ExportFile, idx))
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.bignums.as_ref()?.get_index_of(&n)) {
+            Some(Ptr::from(DagMarker::Verified, idx))
         } else {
-            Some(Ptr::from(DagMarker::TcCtx, self.dag.bignums.as_mut()?.insert_full(n).0))
+            Some(Ptr::from(self.allocation_arena, self.dag.bignums.as_mut()?.insert_full(n).0))
         }
     }
 
@@ -461,8 +509,10 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn alloc_levels(&mut self, ls: Arc<[LevelPtr<'t>]>) -> LevelsPtr<'t> {
         if let Some(idx) = self.export_file.dag.uparams.get_index_of(&ls) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.uparams.get_index_of(&ls)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.uparams.insert_full(ls).0)
+            Ptr::from(self.allocation_arena, self.dag.uparams.insert_full(ls).0)
         }
     }
 
@@ -471,10 +521,12 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub fn alloc_levels_slice(&mut self, ls: &[LevelPtr<'t>]) -> LevelsPtr<'t> {
         if let Some(idx) = self.export_file.dag.uparams.get_index_of(ls) {
             Ptr::from(DagMarker::ExportFile, idx)
+        } else if let Some(idx) = self.verified.and_then(|v| v.dag.uparams.get_index_of(ls)) {
+            Ptr::from(DagMarker::Verified, idx)
         } else if let Some(idx) = self.dag.uparams.get_index_of(ls) {
-            Ptr::from(DagMarker::TcCtx, idx)
+            Ptr::from(self.allocation_arena, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.uparams.insert_full(Arc::from(ls)).0)
+            Ptr::from(self.allocation_arena, self.dag.uparams.insert_full(Arc::from(ls)).0)
         }
     }
 
@@ -756,7 +808,7 @@ impl<'a> LeanDag<'a> {
     }
 
     // Find e.g. `Quot.lift` from "Quot.lift"
-    fn find_name(&self, dot_separated_name: &str) -> Option<NamePtr<'a>> {
+    pub(crate) fn find_name(&self, dot_separated_name: &str) -> Option<NamePtr<'a>> {
         let mut pfx = self.anonymous();
         for s in dot_separated_name.split('.') {
             if let Ok(num) = s.parse::<u64>() {

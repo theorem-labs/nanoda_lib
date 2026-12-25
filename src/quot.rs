@@ -1,8 +1,7 @@
 //! Construction of quotient types
 
-use crate::env::{ConstructorData, Declar, DeclarInfo, InductiveData, EnvLimit};
+use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData};
 use crate::expr::{BinderStyle, BinderStyle::*};
-use crate::tc::TypeChecker;
 use crate::util::TcCtx;
 
 /// From `in ctx, [a, b, c, .., n]`, create `app(app(app(a, b), c).. n)`
@@ -64,9 +63,8 @@ macro_rules! pi_telescope {
 /// The `Quot` declarations rely on `Eq` being defined as it is in
 /// the prelude, so a prereq for checking the `Quot` declarations is asserting
 /// that a propery constructed `Eq` and `Eq.refl`
-fn check_eq<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Declar<'p>) -> Result<(), String> {
+fn check_eq<'t, 'p: 't>(ctx: &mut TcCtx<'t, 'p>, env: &Env<'_, 't>) -> Result<(), String> {
     let name = ctx.str1("Eq");
-    let env = ctx.export_file.new_env(EnvLimit::ByName(declar.info().name));
     let Some(InductiveData { info, num_params: 2, all_ctor_names, .. }) =
         env.get_inductive(&name).cloned()
     else {
@@ -108,8 +106,9 @@ fn check_eq<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Declar<'p>)
 }
 
 #[allow(non_snake_case)]
-pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Declar<'p>) -> Result<(), String> {
-    use crate::util::NamePtr;
+pub(crate) fn reconstruct_quot<'t, 'p: 't>(
+    ctx: &mut TcCtx<'t, 'p>, env: &Env<'_, 't>, declar: &Declar<'t>,
+) -> Result<Declar<'t>, String> {
     let quot_name = ctx.export_file.name_cache.quot.ok_or("missing quotient type")?;
     let quot_mk_name = ctx.export_file.name_cache.quot_mk.unwrap_or_else(|| ctx.str2("Quot", "mk"));
     let quot_lift_name = ctx.export_file.name_cache.quot_lift.unwrap_or_else(|| ctx.str2("Quot", "lift"));
@@ -130,21 +129,14 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
         return Err(format!("invalid universe parameters for {:?}", ctx.debug_print(declar.info().name)));
     }
 
-    let env = ctx.export_file.new_env(EnvLimit::ByName(declar.info().name));
-    let dependencies: &[NamePtr<'_>] = if declar.info().name == quot_name {
-        &[]
-    } else if declar.info().name == quot_mk_name {
-        &[quot_name]
-    } else {
-        &[quot_name, quot_mk_name]
-    };
-    for dependency in dependencies {
-        if !matches!(env.get_declar(dependency), Some(Declar::Quot { .. })) {
-            return Err(format!("missing earlier quotient primitive {:?}", ctx.debug_print(*dependency)));
-        }
-    }
     if declar.info().name == quot_name {
-        check_eq(ctx, declar)?;
+        check_eq(ctx, env)?;
+    } else {
+        for prerequisite in ctx.export_file.prerequisites.for_quot(declar.info().name) {
+            if !matches!(prerequisite.name.and_then(|name| env.get_declar(&name)), Some(Declar::Quot { .. })) {
+                return Err(format!("unavailable reconstructed quotient primitive {}", prerequisite.label));
+            }
+        }
     }
 
     let prop = ctx.prop();
@@ -197,17 +189,15 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
 
     let rab = app!(in ctx; r, a, b);
 
-    if declar.info().name == quot_name {
-        let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
-        tc.check_derived_expr(declar.info().name, "quotient type", declar.info().ty, expected_quot.info().ty)
+    let reconstructed = if declar.info().name == quot_name {
+        expected_quot
     } else if declar.info().name == quot_mk_name {
-        let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
-        tc.check_derived_expr(declar.info().name, "quotient type", declar.info().ty, expected_quot_mk.info().ty)
+        expected_quot_mk
     } else if declar.info().name == quot_lift_name {
         let sort_v = ctx.mk_sort(v_level);
         let levels_v = ctx.alloc_levels_slice(&[v_level]);
-        let levels_uv = declar.info().uparams;
-        check_eq(ctx, declar)?;
+        let levels_uv = expected_uparams;
+        check_eq(ctx, env)?;
         // local for `{B : Sort v}`
         let B = ctx.mk_unique(B_name, Implicit, sort_v);
 
@@ -256,8 +246,7 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
                 },
             },
         };
-        let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
-        tc.check_derived_expr(declar.info().name, "quotient type", declar.info().ty, expected_quot_lift.info().ty)
+        expected_quot_lift
     } else if declar.info().name == quot_ind_name {
         // {B : @Quot A r → Prop}
         let quot_A_r_prop = arrow!(in ctx; quot_A_r, prop);
@@ -285,9 +274,12 @@ pub fn check_quot<'x, 't: 'x, 'p: 't>(ctx: &'x mut TcCtx<'t, 'p>, declar: &Decla
             },
         };
 
-        let mut tc = TypeChecker::new(ctx, &env, Some(*declar.info()));
-        tc.check_derived_expr(declar.info().name, "quotient type", declar.info().ty, expected_quot_ind.info().ty)
+        expected_quot_ind
     } else {
-        Err(format!("invalid quotient declaration {:?}", ctx.debug_print(declar.info().name)))
+        return Err(format!("invalid quotient declaration {:?}", ctx.debug_print(declar.info().name)));
+    };
+    if !ctx.alpha_eq(declar.info().ty, reconstructed.info().ty) {
+        return Err(format!("derived quotient type differs for {:?}", ctx.debug_print(declar.info().name)));
     }
+    Ok(reconstructed)
 }

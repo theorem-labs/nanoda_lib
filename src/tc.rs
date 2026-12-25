@@ -3,7 +3,7 @@ use crate::env::{ConstructorData, Declar, DeclarInfo, Env, InductiveData, RecRul
 use crate::expr::Expr;
 use crate::util::{
     nat_div, nat_mod, nat_sub, nat_gcd, nat_land, nat_lor, nat_pow,
-    nat_xor, nat_shr, nat_shl, ExportFile, ExprPtr, LevelPtr,
+    nat_xor, nat_shr, nat_shl, ExprPtr, LevelPtr,
     LevelsPtr, NamePtr, TcCache, TcCtx, StringPtr, SortedPair
 };
 
@@ -25,9 +25,33 @@ pub(crate) fn invalid_export(message: std::fmt::Arguments<'_>) -> ! {
     panic!("{message}");
 }
 
-struct CheckFailure<'a> {
-    name: NamePtr<'a>,
-    derived_error: Option<String>,
+pub(crate) enum CheckError {
+    Rejected(String),
+    Invalid(String),
+}
+
+pub(crate) fn capture_check<A>(f: impl FnOnce() -> A) -> Result<A, CheckError> {
+    let previous = REPORT_REJECTIONS.replace(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    REPORT_REJECTIONS.set(previous);
+    match result {
+        Ok(value) => Ok(value),
+        Err(payload) => match payload.downcast::<DeclarationRejected>() {
+            Ok(error) => Err(CheckError::Rejected(error.0)),
+            Err(payload) => match payload.downcast::<InvalidExport>() {
+                Ok(error) => Err(CheckError::Invalid(error.0)),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        },
+    }
+}
+
+impl CheckError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Rejected(message) | Self::Invalid(message) => message,
+        }
+    }
 }
 
 pub(crate) fn reject_declaration(message: std::fmt::Arguments<'_>) -> ! {
@@ -117,231 +141,6 @@ pub struct TypeChecker<'x, 't, 'p> {
     pub(crate) declar_info: Option<DeclarInfo<'t>>,
 }
 
-impl<'p> ExportFile<'p> {
-    /// The entry point for checking a declaration `d`.
-    pub fn check_declar(&self, d: &Declar<'p>) {
-        self.check_exported_declar(d, false).unwrap_or_else(|error| panic!("{error}"));
-    }
-
-    fn check_exported_declar(&self, d: &Declar<'p>, report_rejections: bool) -> Result<(), String> {
-        use Declar::*;
-        match d {
-            Axiom { .. } => self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d)),
-            Inductive(..) => return self.check_inductive_declar(d),
-            Quot { .. } => return self.with_ctx(|ctx| crate::quot::check_quot(ctx, d)),
-            Constructor(_) | Recursor(_) if report_rejections => (),
-            Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } =>
-                self.with_tc_and_declar(*d.info(), |tc| {
-                    // As theorem-labs/lean4 v4.36-machcsl-r24's environment.cpp, which lets only the checker of a
-                    // definition, theorem or opaque constant switch to the closure (crate::equiv).
-                    tc.tc_cache.may_switch = true;
-                    tc.check_declar_info(d);
-                    let inferred_type = tc.infer(*val, crate::tc::InferFlag::Check);
-                    tc.assert_def_eq(inferred_type, d.info().ty);
-                }),
-            Constructor(ctor_data) => {
-                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d));
-                assert!(self.declars.get(&ctor_data.inductive_name).is_some());
-            }
-            Recursor(recursor_data) => {
-                self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d));
-                match recursor_data.all_inductives.get(0) {
-                    None => self.with_ctx(|ctx| {
-                        reject!("Recursors must be derived from an associated inductive type, but recursor {:?} had none", ctx.debug_print(recursor_data.info.name))
-                    }),
-                    Some(ind_name) => match self.declars.get(ind_name) {
-                        None => self.with_ctx(|ctx| {
-                            panic!("Recursors must be derived from an associated inductive declaration. Inductive declaration {:?} does not exist", ctx.debug_print(*ind_name))
-                        }),
-                        Some(Inductive {..}) => (),
-                        Some(_) => self.with_ctx(|ctx| {
-                            reject!("Recursors must be derived from an associated inductive type. Declaration {:?} is not an inductive type", ctx.debug_print(*ind_name))
-                        }),
-                    }
-                }
-                let recursor_idx = self.declars.get_index_of(&recursor_data.info.name).unwrap();
-                for ind_name in recursor_data.all_inductives.iter() {
-                    match self.declars.get_index_of(ind_name) {
-                        None => self.with_ctx(|ctx| {
-                            panic!(
-                                "Recursor {:?} references inductive declaration {:?} which does not exist.",
-                                ctx.debug_print(recursor_data.info.name),
-                                ctx.debug_print(*ind_name)
-                            )
-                        }),
-                        Some(ind_idx) => if recursor_idx <= ind_idx {
-                            self.with_ctx(|ctx| {
-                                panic!(
-                                    "Inductive declarations must be exported prior to any derived recursors. ({:?}, {}), ({:?}, {})",
-                                    ctx.debug_print(recursor_data.info.name),
-                                    recursor_idx,
-                                    ctx.debug_print(*ind_name),
-                                    ind_idx
-                                )
-                            })
-                        } 
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Check all declarations in this export file using a single thread.
-    pub fn check_all_declars_serial(&self) {
-        for declar in self.declars.values() {
-            self.check_declar(declar);
-        }
-    }
-
-    /// Check all declarations using workers with the configured stack size.
-    /// Values of `num_threads` <= 1 run serially in one worker.
-    pub fn check_all_declars(&self) {
-        self.check_worker_declarations(false).unwrap_or_else(|error| panic!("{error}"));
-    }
-
-    /// Check all declarations and return the names of those rejected by the type checker.
-    /// A panic or a failure to finish checking never returns a partial report.
-    pub fn rejected_declarations(&self) -> Result<Vec<String>, String> {
-        let mut failures = self.check_worker_declarations(true)?;
-        // The export orders each declaration after its dependencies, except for
-        // references within a mutual block. Judge failed blocks after their prerequisites.
-        failures.sort_unstable_by_key(|failure| self.declars.get_index_of(&failure.name));
-        let mut roots = crate::util::new_fx_hash_set();
-        for CheckFailure { name, derived_error } in failures {
-            if !roots.is_empty() && self.with_ctx(|ctx| ctx.reaches_rejection(name, &roots)) {
-                continue;
-            }
-            if let Some(reason) = derived_error {
-                return Err(self.with_ctx(|ctx| format!(
-                    "cannot reconstruct derived block {:?}: {reason}", ctx.debug_print(name),
-                )));
-            }
-            roots.insert(name);
-        }
-        let mut names = self.with_ctx(|ctx| roots.into_iter()
-            .map(|name| format!("{:?}", ctx.debug_print(name))).collect::<Vec<_>>());
-        names.sort_unstable();
-        Ok(names)
-    }
-
-    fn check_worker_declarations(&self, report_rejections: bool) -> Result<Vec<CheckFailure<'p>>, String> {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        let num_threads = self.config.num_threads.max(1);
-        if self.config.stack_size_bytes == 0 {
-            return Err("stack_size_bytes must be greater than zero".into());
-        }
-        let task_num = AtomicUsize::new(0);
-        std::thread::scope(|sco| {
-            let mut handles = Vec::new();
-            for i in 0..num_threads {
-                handles.push(
-                    std::thread::Builder::new()
-                        .name(format!("thread_{}", i))
-                        .stack_size(self.config.stack_size_bytes)
-                        .spawn_scoped(sco, || {
-                            REPORT_REJECTIONS.set(report_rejections);
-                            let mut rejected = Vec::new();
-                            let mut check = |declar: &Declar<'p>| -> Result<(), String> {
-                                if !report_rejections {
-                                    return self.check_exported_declar(declar, false);
-                                }
-                                let derived = matches!(declar, Declar::Inductive(_) | Declar::Quot { .. });
-                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                                    self.check_exported_declar(declar, true)
-                                ));
-                                let derived_error = match result {
-                                    Ok(Ok(())) => return Ok(()),
-                                    Ok(Err(reason)) if derived => Some(reason),
-                                    Ok(Err(reason)) => return Err(reason),
-                                    Err(payload) => match payload.downcast::<DeclarationRejected>() {
-                                        Ok(reason) => derived.then_some(reason.0),
-                                        Err(payload) => match payload.downcast::<InvalidExport>() {
-                                            Ok(error) => return Err(error.0),
-                                            Err(payload) => std::panic::resume_unwind(payload),
-                                        }
-                                    },
-                                };
-                                rejected.push(CheckFailure { name: declar.info().name, derived_error });
-                                Ok(())
-                            };
-                            if num_threads == 1 {
-                                self.declars.values().try_for_each(check)?;
-                            } else {
-                                loop {
-                                    let idx = task_num.fetch_add(1, Relaxed);
-                                    if let Some((_, declar)) = self.declars.get_index(idx) {
-                                        check(declar)?;
-                                    } else {
-                                        break
-                                    }
-                                }
-                            }
-                            Ok::<Vec<CheckFailure<'p>>, String>(rejected)
-                        })
-                        .map_err(|error| format!("could not spawn checker worker {i}: {error}"))?,
-                )
-            }
-            let mut rejected = Vec::new();
-            for t in handles {
-                match t.join() {
-                    Ok(names) => rejected.extend(names?),
-                    Err(payload) => std::panic::resume_unwind(payload),
-                }
-            }
-            Ok(rejected)
-        })
-    }
-}
-
-impl<'t, 'p: 't> TcCtx<'t, 'p> {
-    fn reaches_rejection(&mut self, name: NamePtr<'t>, roots: &crate::util::FxHashSet<NamePtr<'t>>) -> bool {
-        let mut seen_names = crate::util::new_fx_hash_set();
-        let mut seen_exprs = crate::util::new_fx_hash_set();
-        let mut names = vec![name];
-        let mut exprs = Vec::new();
-        while let Some(name) = names.pop() {
-            if roots.contains(&name) {
-                return true;
-            }
-            if !seen_names.insert(name) {
-                continue;
-            }
-            let Some(decl) = self.export_file.declars.get(&name) else { continue };
-            exprs.push(decl.info().ty);
-            match decl {
-                Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } =>
-                    exprs.push(*val),
-                Declar::Inductive(info) => {
-                    names.extend(info.all_ind_names.iter().copied());
-                    names.extend(info.all_ctor_names.iter().copied());
-                }
-                Declar::Constructor(info) => names.push(info.inductive_name),
-                Declar::Recursor(info) => names.extend(info.all_inductives.iter().copied()),
-                Declar::Quot { .. } => names.push(self.str1("Eq")),
-                Declar::Axiom { .. } => {}
-            }
-            while let Some(expr) = exprs.pop() {
-                if !seen_exprs.insert(expr) {
-                    continue;
-                }
-                match self.read_expr(expr) {
-                    Const { name, .. } => names.push(name),
-                    App { fun, arg, .. } => exprs.extend([fun, arg]),
-                    Pi { binder_type, body, .. } | Lambda { binder_type, body, .. } =>
-                        exprs.extend([binder_type, body]),
-                    Let { binder_type, val, body, .. } => exprs.extend([binder_type, val, body]),
-                    Proj { ty_name, structure, .. } => {
-                        names.push(ty_name);
-                        exprs.push(structure);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
-}
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub fn new(dag: &'x mut TcCtx<'t, 'p>, env: &'x Env<'x, 't>, declar_info: Option<DeclarInfo<'t>>) -> Self {
@@ -387,6 +186,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
             }
             self.ctx.subst_declar_info_levels(declar_info, c_uparams)
+        } else if self.env.has_unavailable_derived(&c_name) {
+            reject!("derived prerequisite {:?} is quarantined", self.ctx.debug_print(c_name))
         } else {
             invalid_export(format_args!("constant {:?} was not found in the environment",
                 self.ctx.debug_print(c_name)));

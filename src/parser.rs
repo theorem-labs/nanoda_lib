@@ -5,6 +5,7 @@ use crate::expr::{BinderStyle, Expr};
 use crate::hash64;
 use crate::level::Level;
 use crate::name::Name;
+use crate::prerequisites::{Prerequisites, Requirement};
 use crate::util::{
     new_fx_hash_map, new_fx_index_map, new_fx_hash_set, BigUintPtr, Config, DagMarker, ExprPtr, FxHashMap, FxHashSet, FxIndexMap,
     LeanDag, LevelPtr, LevelsPtr, NamePtr, StringPtr,
@@ -441,7 +442,8 @@ pub(crate) fn parse_export<'p, R: BufRead>(
     if strict_header && parser.declars.is_empty() && parser.skipped.is_empty() {
         return Err("Export contains no declarations".into());
     }
-    parser.check_declaration_dependencies()?;
+    let prerequisites = Prerequisites::new(&parser.dag);
+    parser.check_declaration_dependencies(&prerequisites)?;
     
     // If the execution config has `unknown_pp_declar_hard_error: true`, and a `pp_declars` 
     // that includes `foo`, then we return early with an error if no `foo` declaration is present 
@@ -497,6 +499,7 @@ pub(crate) fn parse_export<'p, R: BufRead>(
         config: parser.config,
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
+        prerequisites,
     };
     Ok((export_file, parser.skipped))
 }
@@ -520,7 +523,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
             self.config.permitted_axioms.as_ref().map(|v| v.contains(&self.name_to_string(n))).unwrap_or(false)
     }
 
-    fn check_declaration_dependencies(&self) -> Result<(), String> {
+    fn check_declaration_dependencies(&self, prerequisites: &Prerequisites<'a>) -> Result<(), String> {
         let mut checked = vec![false; self.dag.exprs.len()];
         let mut pending = Vec::new();
         for (index, (_, declaration)) in self.declars.iter().enumerate() {
@@ -543,13 +546,13 @@ impl<'a, R: BufRead> Parser<'a, R> {
                             _ => return Err("unexpected declaration in an inductive block".into()),
                         };
                         let info = member.info();
-                        self.check_expr_dependencies(info.ty, info.name, limit, &mut checked, &mut pending)?;
+                        self.check_expr_dependencies(info.ty, info.name, limit, prerequisites, &mut checked, &mut pending)?;
                     }
                     // Computation rules can call any of the generated recursors in this block.
                     for member in declarations {
                         if let Declar::Recursor(rec) = member {
                             for rule in rec.rec_rules.iter() {
-                                self.check_expr_dependencies(rule.val, rec.info.name, end, &mut checked, &mut pending)?;
+                                self.check_expr_dependencies(rule.val, rec.info.name, end, prerequisites, &mut checked, &mut pending)?;
                             }
                         }
                     }
@@ -557,9 +560,14 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 Declar::Constructor(_) | Declar::Recursor(_) => (),
                 _ => {
                     let info = declaration.info();
-                    self.check_expr_dependencies(info.ty, info.name, index, &mut checked, &mut pending)?;
+                    if matches!(declaration, Declar::Quot { .. }) {
+                        for requirement in prerequisites.for_quot(info.name) {
+                            self.check_prerequisite(info.name, index, *requirement)?;
+                        }
+                    }
+                    self.check_expr_dependencies(info.ty, info.name, index, prerequisites, &mut checked, &mut pending)?;
                     if let Declar::Definition { val, .. } | Declar::Theorem { val, .. } | Declar::Opaque { val, .. } = declaration {
-                        self.check_expr_dependencies(*val, info.name, index, &mut checked, &mut pending)?;
+                        self.check_expr_dependencies(*val, info.name, index, prerequisites, &mut checked, &mut pending)?;
                     }
                 }
             }
@@ -572,6 +580,7 @@ impl<'a, R: BufRead> Parser<'a, R> {
         root: ExprPtr<'a>,
         declaration: NamePtr<'a>,
         limit: usize,
+        prerequisites: &Prerequisites<'a>,
         checked: &mut [bool],
         pending: &mut Vec<ExprPtr<'a>>,
     ) -> Result<(), String> {
@@ -589,7 +598,32 @@ impl<'a, R: BufRead> Parser<'a, R> {
                                        self.name_to_string(declaration), self.name_to_string(name)));
                 }
             }
+            for requirement in prerequisites.for_expr(expr) {
+                self.check_prerequisite(declaration, limit, requirement)?;
+            }
             push_expr_children(expr, pending);
+        }
+        Ok(())
+    }
+
+    fn check_prerequisite(
+        &self, declaration: NamePtr<'a>, limit: usize, requirement: Requirement<'a>,
+    ) -> Result<(), String> {
+        let error = || format!("invalid export dependency: '{}' requires earlier kernel prerequisite '{}'",
+                              self.name_to_string(declaration), requirement.label);
+        let (index, _, entry) = requirement.name.and_then(|name| self.declars.get_full(&name))
+            .ok_or_else(error)?;
+        if index >= limit {
+            return Err(error());
+        }
+        if requirement.constructors {
+            if let Declar::Inductive(ind) = entry {
+                for name in &*ind.all_ctor_names {
+                    if !self.declars.get_index_of(name).is_some_and(|index| index < limit) {
+                        return Err(format!("{} and its constructor '{}'", error(), self.name_to_string(*name)));
+                    }
+                }
+            }
         }
         Ok(())
     }

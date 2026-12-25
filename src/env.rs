@@ -182,6 +182,10 @@ impl<'a> Declar<'a> {
             | Opaque { info, .. } => info,
         }
     }
+
+    pub(crate) fn is_derived(&self) -> bool {
+        matches!(self, Self::Inductive(_) | Self::Constructor(_) | Self::Recursor(_) | Self::Quot { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +227,7 @@ pub struct Env<'x, 'a: 'x> {
     declars: &'a FxIndexMap<NamePtr<'a>, Declar<'a>>,
     /// Used for checking nested inductives.
     temp_declars: Option<&'x FxIndexMap<NamePtr<'a>, Declar<'a>>>,
+    verified_derived: Option<&'x DeclarMap<'a>>,
     #[allow(dead_code)]
     pub(crate) notation: &'a FxHashMap<NamePtr<'a>, Notation<'a>>,
     /// `cutoff` is used to mark the end of what should be the "visible" environment.
@@ -254,13 +259,27 @@ impl<'x, 'a: 'x> Env<'x, 'a> {
             EnvLimit::PpUnlimited => declars.len(),
             EnvLimit::ByName(n) => declars.get_index_of(&n).unwrap_or(0),
         };
-        Self { declars, cutoff, temp_declars, notation }
+        Self { declars, cutoff, temp_declars, verified_derived: None, notation }
     }
 
-    /// Retrieve a declaration by first checking the contents of any temporary extension,
-    /// then checking the persistent environment.
+    pub(crate) fn with_verified_derived(mut self, declars: &'x DeclarMap<'a>) -> Self {
+        self.verified_derived = Some(declars);
+        self
+    }
+
     pub fn get_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> {
-        self.temp_declars.as_ref().and_then(|ext| ext.get(n)).or_else(|| self.get_old_declar(n))
+        if let Some(declaration) = self.get_temp_declar(n) {
+            return Some(declaration);
+        }
+        let declaration = self.get_old_declar(n)?;
+        match self.verified_derived {
+            Some(verified) if declaration.is_derived() => verified.get(n),
+            _ => Some(declaration),
+        }
+    }
+
+    pub(crate) fn has_unavailable_derived(&self, n: &NamePtr<'a>) -> bool {
+        self.verified_derived.is_some() && self.get_old_declar(n).is_some_and(Declar::is_derived)
     }
 
     /// Get a declaration, only looking in the temporary extension.
