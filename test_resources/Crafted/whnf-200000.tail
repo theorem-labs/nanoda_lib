@@ -1,0 +1,15 @@
+{"const":{"name":22,"us":[1]},"ie":3635}
+{"ie":3636,"lam":{"binderInfo":"default","body":31,"name":21,"type":31}}
+{"ie":3637,"lam":{"binderInfo":"default","body":4,"name":151,"type":31}}
+{"ie":3638,"lam":{"binderInfo":"default","body":3637,"name":47,"type":31}}
+{"ie":3639,"natVal":"200000"}
+{"app":{"arg":3636,"fn":3635},"ie":3640}
+{"app":{"arg":623,"fn":3640},"ie":3641}
+{"app":{"arg":3638,"fn":3641},"ie":3642}
+{"app":{"arg":3639,"fn":3642},"ie":3643}
+{"app":{"arg":3643,"fn":980},"ie":3644}
+{"app":{"arg":623,"fn":3644},"ie":3645}
+{"app":{"arg":623,"fn":1051},"ie":3646}
+{"in":654,"str":{"pre":0,"str":"Adv"}}
+{"in":655,"str":{"pre":654,"str":"t"}}
+{"thm":{"all":[655],"levelParams":[],"name":655,"type":3645,"value":3646}}

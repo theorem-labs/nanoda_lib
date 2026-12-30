@@ -409,7 +409,11 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if let Some(idx) = self.export_file.dag.exprs.get_index_of(&e) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
-            Ptr::from(DagMarker::TcCtx, self.dag.exprs.insert_full(e).0)
+            let (idx, new) = self.dag.exprs.insert_full(e);
+            if new {
+                crate::util::pass::charge_term();
+            }
+            Ptr::from(DagMarker::TcCtx, idx)
         }
     }
 
@@ -851,6 +855,21 @@ pub(crate) struct TcCache<'t> {
     /// A cache of congruence failures during the lazy delta step procedure, Lean's `m_failure`
     /// (`failed_before` and `cache_failure` in type_checker.cpp).
     pub(crate) congr_fail_cache: FxHashSet<SortedPair<'t>>,
+    /// Pairs this checker answered `false`, under the `eager_mode` the answer was found in (the key's `bool`):
+    /// that setting changes what `decide_def_eq` does, so an answer found under one of them says nothing about
+    /// the other. Lean's kernel keeps a failure only of the congruence pair (`cache_failure`,
+    /// type_checker.cpp:1185). A record is only what this checker knew when it made it, and it keeps learning,
+    /// so a record can refuse a pair this checker would now accept, and it can also keep a reduction from
+    /// firing and so let congruence accept a pair the reference rules refuse. That is why records exist in the
+    /// fast pass alone, which runs only for a declaration that spent the plain pass's step limit
+    /// (`ExportFile::check_declar`).
+    pub(crate) false_cache: FxHashSet<(SortedPair<'t>, bool)>,
+    /// One free variable per binder type, so that two comparisons under binders of the same type are the same
+    /// pair of pointers and the caches can answer the second of them.
+    pub(crate) canon_locals: FxHashMap<ExprPtr<'t>, ExprPtr<'t>>,
+    /// The canonical variables that stand open right now. A binder whose variable is already open gets a new one,
+    /// so a body can never take the variable of a binder open around it.
+    pub(crate) open_locals: FxHashSet<ExprPtr<'t>>,
     /// Strong reduction is not used during type-checking, this is more of a library/inspection feature.
     pub(crate) strong_cache: UniqueHashMap<(ExprPtr<'t>, bool, bool), ExprPtr<'t>>,
     /// Values of the free variables standing for `let`-bound variables while the body of the `let`
@@ -873,6 +892,9 @@ impl<'t> TcCache<'t> {
             whnf_no_unfolding_cache: new_unique_hash_map(),
             eq_cache: new_fx_hash_set(),
             congr_fail_cache: new_fx_hash_set(),
+            false_cache: new_fx_hash_set(),
+            canon_locals: new_fx_hash_map(),
+            open_locals: new_fx_hash_set(),
             strong_cache: new_unique_hash_map(),
             let_vals: new_fx_hash_map(),
             equiv: None,
@@ -889,6 +911,9 @@ impl<'t> TcCache<'t> {
         self.whnf_no_unfolding_cache.clear();
         self.eq_cache.clear();
         self.congr_fail_cache.clear();
+        self.false_cache.clear();
+        self.canon_locals.clear();
+        self.open_locals.clear();
         self.strong_cache.clear();
         self.let_vals.clear();
         self.equiv = None;
@@ -900,6 +925,278 @@ impl<'t> TcCache<'t> {
             self.equiv = Some(crate::equiv::Equiv::new());
         }
     }
+}
+
+/// The rules and the step budget of the pass that is checking a declaration on this thread.
+///
+/// `ExportFile::check_declar` checks a declaration in up to three passes. The first has the reference kernel's
+/// rules and a limit; nearly every declaration ends inside it, and then its answer, accept or refuse, is the
+/// verdict. Only a declaration that reaches the limit is checked again, from nothing, by the fast pass, which adds
+/// two rules: a pair answered `false` is recorded, and two binders of one type share a free variable. The fast
+/// pass has a limit of its own. If it accepts, that is the verdict. If it refuses, fails or reaches its limit, the
+/// declaration is checked a third time with the reference rules and no limit, as this checker did before the
+/// limits existed.
+///
+/// These facts are per thread and not in the checker, because a pass ends by unwinding, which destroys the
+/// checker, and the driver reads afterwards what ended it. One declaration is checked on one thread, and a thread
+/// checks one declaration at a time (`ExportFile::check_all_declars`).
+pub(crate) mod pass {
+    use std::cell::Cell;
+
+    /// A pass's limits: how many steps (`charge`) and how many new terms (`charge_term`) it may take. Both are
+    /// counts of work, not of time or memory, so a verdict does not depend on the machine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Limit {
+        pub(crate) steps: u64,
+        pub(crate) terms: u64,
+    }
+
+    /// The first pass's limit. New terms are what fill the memory, so their limit comes from the memory of the
+    /// machine; the numbers are from the reference rules plus a counter over the large export where the growth
+    /// was found, checked with 4 threads:
+    ///
+    /// * New terms, 230,000,000. With the export loaded the process held 11.3 GiB, and each new term of a
+    ///   running declaration added 54 to 60 bytes more. Take a 128 GiB machine, 4 threads, and up to 20 GiB
+    ///   used beside the checker. With all four threads at this limit
+    ///   at once: 11.3 + 4 x 230,000,000 x 60 bytes (51.4 GiB) + 20 = 82.7 GiB, 65 % of
+    ///   128 GiB. This sum assumes that no third pass runs: the third pass has no limit, and a declaration in it
+    ///   takes what the reference rules take (the largest there: 559,359,429 new terms, about 31 GiB). It is
+    ///   also one checker process at a time: two processes at this limit would not fit on that machine
+    ///   (about 164 GiB). It stays below 234,881,024 (7/8 of 2^28),
+    ///   where the term table's index doubles and the old and new index are in memory together.
+    ///   Every declaration of that export that finishes stays in the plain pass but one: the largest below the
+    ///   limit has 183,681,612 new terms (1.25 times fewer), and the one with 559,359,429 goes on
+    ///   to the fast pass, as does the one that never finishes (2^31 new terms when the term table overflows,
+    ///   `Ptr`).
+    /// * Steps, 5,000,000,000. No count separates the two: two declarations that finish take 2,368,271,794
+    ///   and 2,318,209,690 steps, more than the 1,433,424,732 at which the other one overflows. So the step
+    ///   limit only bounds a declaration that would run without end while making few terms, and sits 2.1 times
+    ///   above every finished declaration, where it decides none of them.
+    pub(crate) const PLAIN_LIMIT: Limit = Limit { steps: 5_000_000_000, terms: 230_000_000 };
+
+    /// The fast pass's limit. Its steps have to end the pass well before its recursion can run out of stack. On
+    /// the two deepest shapes we built, `Crafted/records` with its count raised and `Crafted/lost` (a comparison
+    /// the reference rules settle by one reduction and the records turn into a deep search), the stack grows by 15
+    /// and 9 bytes a step: a 16 MiB stack runs out at 1,094,872 and 1,933,948 steps, and a 32 MiB one at
+    /// 2,188,746 for `records`, so the default stack of 1 GiB lasts about 70 million and 124 million steps. This
+    /// limit is 23 times below the first. The declaration that never finishes in the first pass takes 1,299,941
+    /// steps and 2,334,180 new terms in the fast pass. Its new terms have the first pass's limit, for the same
+    /// memory.
+    pub(crate) const FAST_LIMIT: Limit = Limit { steps: 3_000_000, terms: 230_000_000 };
+
+    /// The payload a pass unwinds with when it reaches its limit. It has a type of its own, so that the driver
+    /// tells it from a refusal, and it is raised by `resume_unwind`, which runs no panic hook and so prints
+    /// nothing. A limit never answers a comparison: a `false` would be recorded by the fast pass and could keep
+    /// a K reduction from firing.
+    pub(crate) struct LimitReached;
+
+    thread_local! {
+        /// Whether the records and the shared variables are in force. Off outside a pass, so that a checker made
+        /// anywhere else (the pretty printer's) has the reference rules.
+        static FAST: Cell<bool> = const { Cell::new(false) };
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+        static TERMS: Cell<u64> = const { Cell::new(0) };
+        /// `None`: no limit.
+        static LIMIT: Cell<Option<Limit>> = const { Cell::new(None) };
+        /// Whether a panic on this thread is one the driver will catch and throw away (a failed fast pass), so
+        /// that it prints nothing: the output holds the verdict's messages alone.
+        static QUIET: Cell<bool> = const { Cell::new(false) };
+        /// Test builds only: limits that replace the two above, to drive every path with small inputs.
+        #[cfg(test)]
+        static TEST_LIMITS: Cell<Option<(Limit, Limit)>> = const { Cell::new(None) };
+        /// Test builds only: how many passes of each kind began (`begin`), so that a test can show which paths
+        /// it took: [plain with a limit, fast, plain without a limit].
+        #[cfg(test)]
+        static BEGUN: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+        /// Test builds only: the lines `say` printed on this thread, so that a test can read them.
+        #[cfg(test)]
+        static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn fast() -> bool { FAST.with(|c| c.get()) }
+
+    pub(crate) fn steps() -> u64 { STEPS.with(|c| c.get()) }
+
+    pub(crate) fn terms() -> u64 { TERMS.with(|c| c.get()) }
+
+    pub(crate) fn plain_limit() -> Limit {
+        #[cfg(test)]
+        if let Some((plain, _)) = TEST_LIMITS.with(|c| c.get()) {
+            return plain
+        }
+        PLAIN_LIMIT
+    }
+
+    pub(crate) fn fast_limit() -> Limit {
+        #[cfg(test)]
+        if let Some((_, fast)) = TEST_LIMITS.with(|c| c.get()) {
+            return fast
+        }
+        FAST_LIMIT
+    }
+
+    /// One step of work: a decision of definitional equality (`decide_def_eq`), an uncached inference, a turn of
+    /// `whnf`, an uncached `whnf_no_unfolding_aux`, or a turn of lazy delta reduction. Unlike `core_steps`, which
+    /// feeds the closure's switch rule and does not see reduction, this count grows with every reduction. It is
+    /// compared with the limit before it grows, so it can neither overflow nor pass the limit.
+    #[inline(always)]
+    pub(crate) fn charge() {
+        let n = STEPS.with(|c| c.get());
+        if let Some(limit) = LIMIT.with(|c| c.get()) {
+            if n >= limit.steps {
+                limit_reached()
+            }
+        }
+        STEPS.with(|c| c.set(n.saturating_add(1)));
+    }
+
+    /// One new term in a checking context's term table: what fills the memory, and what overflowed the table's
+    /// 31-bit index on the declaration that the reference rules never finish.
+    #[inline(always)]
+    pub(crate) fn charge_term() {
+        let n = TERMS.with(|c| c.get());
+        if let Some(limit) = LIMIT.with(|c| c.get()) {
+            if n >= limit.terms {
+                limit_reached()
+            }
+        }
+        TERMS.with(|c| c.set(n.saturating_add(1)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn limit_reached() -> ! { std::panic::resume_unwind(Box::new(LimitReached)) }
+
+    /// Print one of the driver's lines (`ExportFile::check_declar`) on stdout. Test builds also keep it (`said`).
+    pub(crate) fn say(line: String) {
+        println!("{line}");
+        #[cfg(test)]
+        SAID.with(|c| c.borrow_mut().push(line));
+    }
+
+    /// Hold this thread in one pass for as long as the guard lives: its rules, a fresh count, its limit, and
+    /// whether its panics print. The guard puts back what was there before, whether the pass returns or unwinds.
+    pub(crate) fn begin(fast_rules: bool, limit: Option<Limit>, quiet: bool) -> Guard {
+        let g = Guard {
+            fast: FAST.with(|c| c.replace(fast_rules)),
+            steps: STEPS.with(|c| c.replace(0)),
+            terms: TERMS.with(|c| c.replace(0)),
+            limit: LIMIT.with(|c| c.replace(limit)),
+            quiet: QUIET.with(|c| c.replace(quiet)),
+        };
+        install_quiet_hook();
+        #[cfg(test)]
+        BEGUN.with(|c| {
+            let mut n = c.get();
+            n[if fast_rules { 1 } else if limit.is_some() { 0 } else { 2 }] += 1;
+            c.set(n)
+        });
+        g
+    }
+
+    pub(crate) struct Guard {
+        fast: bool,
+        steps: u64,
+        terms: u64,
+        limit: Option<Limit>,
+        quiet: bool,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAST.with(|c| c.set(self.fast));
+            STEPS.with(|c| c.set(self.steps));
+            TERMS.with(|c| c.set(self.terms));
+            LIMIT.with(|c| c.set(self.limit));
+            QUIET.with(|c| c.set(self.quiet));
+        }
+    }
+
+    /// The process's panic hook, once: the hook that was there, except on a thread whose pass is quiet.
+    fn install_quiet_hook() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !QUIET.with(|c| c.get()) {
+                    previous(info)
+                }
+            }));
+        });
+    }
+
+    /// Test builds only: the passes begun on this thread since `reset_begun`, by kind.
+    #[cfg(test)]
+    pub(crate) fn begun() -> [u64; 3] { BEGUN.with(|c| c.get()) }
+
+    #[cfg(test)]
+    pub(crate) fn reset_begun() { BEGUN.with(|c| c.set([0; 3])) }
+
+    /// Test builds only: the lines `say` printed on this thread since the last call, which it clears.
+    #[cfg(test)]
+    pub(crate) fn said() -> Vec<String> { SAID.with(|c| std::mem::take(&mut *c.borrow_mut())) }
+
+    /// Test builds only: run `f` with `plain` and `fast` in place of the two limits.
+    #[cfg(test)]
+    pub(crate) fn with_limits<T>(plain: Limit, fast: Limit, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<(Limit, Limit)>);
+        impl Drop for Restore {
+            fn drop(&mut self) { TEST_LIMITS.with(|c| c.set(self.0)) }
+        }
+        let _restore = Restore(TEST_LIMITS.with(|c| c.replace(Some((plain, fast)))));
+        f()
+    }
+}
+
+/// Switches for the two checks that state what the canonical variables and the `false` records must obey. They
+/// exist in test builds only, so a release checker carries none of this. Each is per thread, because a checker
+/// and its caches are.
+#[cfg(test)]
+pub(crate) mod canon_checks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CAPTURE: Cell<bool> = const { Cell::new(false) };
+        static REUSE_OPEN: Cell<bool> = const { Cell::new(false) };
+        static CAPTURES: Cell<u64> = const { Cell::new(0) };
+        static CAPTURE_ASKED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Check, where a binder takes a canonical variable, that the variable is not already free in this
+    /// comparison's terms.
+    pub(crate) fn capture() -> bool { CAPTURE.with(|c| c.get()) }
+
+    /// Drop the guard that keeps an open canonical variable from being taken again. This is the unsound shape,
+    /// and it is here so that a control can show the capture check firing.
+    pub(crate) fn reuse_open_locals() -> bool { REUSE_OPEN.with(|c| c.get()) }
+
+    pub(crate) fn note_capture() { CAPTURES.with(|c| c.set(c.get() + 1)) }
+
+    /// Counted where the capture check actually ran, so that a run which checked nothing says so instead of
+    /// reading as a clean one.
+    pub(crate) fn note_capture_asked() { CAPTURE_ASKED.with(|c| c.set(c.get() + 1)) }
+
+    /// Run `f` on this thread with the named checks on. A check that fires also panics, so the switches are put
+    /// back by a guard rather than after the call: a panic must not leave them set for the next test on this
+    /// thread.
+    pub(crate) fn with<T>(capture_on: bool, reuse_open: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CAPTURE.with(|c| c.set(false));
+                REUSE_OPEN.with(|c| c.set(false));
+            }
+        }
+        let _restore = Restore;
+        CAPTURE.with(|c| c.set(capture_on));
+        REUSE_OPEN.with(|c| c.set(reuse_open));
+        f()
+    }
+
+    pub(crate) fn captures() -> u64 { CAPTURES.with(|c| c.get()) }
+
+    pub(crate) fn capture_asked() -> u64 { CAPTURE_ASKED.with(|c| c.get()) }
+
 }
 
 #[derive(Debug, Clone, Deserialize)]

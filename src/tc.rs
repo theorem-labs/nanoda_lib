@@ -79,7 +79,74 @@ pub struct TypeChecker<'x, 't, 'p> {
 
 impl<'p> ExportFile<'p> {
     /// The entry point for checking a declaration `d`.
+    ///
+    /// First `d` is checked with the reference kernel's rules and a limit on its steps and new terms
+    /// (`pass::PLAIN_LIMIT`). If that pass ends inside the limit, its answer is the verdict, accept or refuse, and
+    /// nothing else runs: for every declaration the reference rules finish inside the limit this checker does
+    /// exactly what it did before the limit existed.
+    ///
+    /// A declaration that reaches the limit is checked again from nothing by the fast pass, which adds two rules:
+    /// a pair answered `false` is recorded (`def_eq`), and two binders of one type share a free variable
+    /// (`canonical_local`). If the fast pass accepts, that is the verdict, and the declaration's position in the
+    /// export is printed, since the reference rules did not accept it inside the limit. If it refuses, fails or
+    /// reaches its own limit, nothing of it is kept: the declaration is checked a third time with the reference
+    /// rules and no limit.
+    ///
+    /// The fast pass does not always give the reference rules' answer, in both directions. It can refuse what they
+    /// accept (a record can keep a K reduction from firing), and that costs only the third pass. It can also accept
+    /// what they refuse, and that remains: without the closure (`crate::equiv`), which the fast pass does not
+    /// switch to, it may not learn an equality that would let a K reduction fire, so two stuck terms stay stuck and
+    /// congruence accepts them (`test_resources/Crafted/kclosure`, a file the reference rules refuse after 840,532
+    /// of the limit's steps, far below the limit, so the first pass refuses it). Every `true` it answers still
+    /// comes from a rule of definitional equality or from a pair already proved equal in the same
+    /// declaration's check.
+    ///
+    /// A pass ends by unwinding: a refusal is a panic, and a limit is `pass::LimitReached`, raised without a
+    /// message. Catching both is safe because a check owns everything it writes: `check_declar_once` builds a
+    /// `LeanDag` and a `TcCtx` of its own for each checker it makes (`ExportFile::with_ctx`, `with_tc`,
+    /// `with_tc_and_declar`), the export file and the environment behind `&self` are read-only while checking
+    /// (every `alloc_*` writes to the context's own dag), and this checker holds no lock. So nothing half-written
+    /// outlives a pass, and each pass starts from nothing. A failed fast pass prints nothing, because its result
+    /// is thrown away and the output should hold the verdict's messages alone; a refusal prints its message once.
+    /// The three lines the driver prints hold the declaration's position in the export and counts, and no text of
+    /// the export: a name in an export can hold any text, a newline included.
     pub fn check_declar(&self, d: &Declar<'p>) {
+        use crate::util::pass;
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        let first = {
+            let _plain = pass::begin(false, Some(pass::plain_limit()), false);
+            catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d))).map_err(|e| (e, pass::steps(), pass::terms()))
+        };
+        let (steps, terms) = match first {
+            Ok(()) => return,
+            Err((payload, _, _)) if !payload.is::<pass::LimitReached>() => resume_unwind(payload),
+            Err((_, steps, terms)) => (steps, terms),
+        };
+        // Its position in the export's list of declarations, as `check_all_declars` takes them.
+        let at = self.declars.get_index_of(&d.info().name).unwrap_or(usize::MAX);
+        pass::say(format!(
+            "nanoda: declaration {at}: the plain pass reached its limit ({steps} steps, {terms} new terms); fast pass"
+        ));
+        let fast = {
+            let _fast = pass::begin(true, Some(pass::fast_limit()), true);
+            catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d))).map_err(|e| e.is::<pass::LimitReached>())
+        };
+        match fast {
+            Ok(()) => {
+                pass::say(format!("nanoda: declaration {at}: accepted by the fast pass alone"));
+                return
+            }
+            Err(limit) => pass::say(format!(
+                "nanoda: declaration {at}: the fast pass {}; plain pass without a limit",
+                if limit { "reached its limit" } else { "did not accept it" }
+            )),
+        }
+        let _plain = pass::begin(false, None, false);
+        self.check_declar_once(d)
+    }
+
+    /// One check of `d`, under whichever rules `crate::util::pass` has in force.
+    pub(crate) fn check_declar_once(&self, d: &Declar<'p>) {
         use Declar::*;
         match d {
             Axiom { .. } => self.with_tc_and_declar(*d.info(), |tc| tc.check_declar_info(d).unwrap()),
@@ -89,7 +156,9 @@ impl<'p> ExportFile<'p> {
                 self.with_tc_and_declar(*d.info(), |tc| {
                     // As theorem-labs/lean4 v4.36-machcsl-r24's environment.cpp, which lets only the checker of a
                     // definition, theorem or opaque constant switch to the closure (crate::equiv).
-                    tc.tc_cache.may_switch = true;
+                    // The fast pass does not: its shared variables and the closure's learned equalities together
+                    // can accept what the reference rules refuse (`test_resources/Crafted/shared`).
+                    tc.tc_cache.may_switch = !crate::util::pass::fast();
                     tc.check_declar_info(d).unwrap();
                     let inferred_type = tc.infer(*val, crate::tc::InferFlag::Check);
                     tc.assert_def_eq(inferred_type, d.info().ty);
@@ -543,6 +612,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    /// In the fast pass, drop the records and the shared variables when eager mode goes on and when it goes off.
+    /// Eager mode decides pairs that the other mode leaves stuck, and what it proves equal stays in `eq_cache`:
+    /// a pair recorded `false` before could then keep a K reduction from firing, and congruence would accept two
+    /// stuck terms that the reference rules reduce and refuse (`test_resources/Crafted/keager_costly`).
+    fn forget_fast_facts(&mut self) {
+        if crate::util::pass::fast() {
+            self.tc_cache.false_cache.clear();
+            self.tc_cache.canon_locals.clear();
+        }
+    }
+
     pub(crate) fn infer(&mut self, e: ExprPtr<'t>, flag: InferFlag) -> ExprPtr<'t> {
         if let Some(cached) = self.tc_cache.infer_cache_check.get(&e).copied() {
             return cached
@@ -552,6 +632,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 return cached
             }
         }
+        crate::util::pass::charge();
         let r = match self.ctx.read_expr(e) {
             Local { binder_type, .. } => binder_type,
             Var { .. } => panic!("no loose bvars allowed in infer"),
@@ -603,12 +684,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         let binder_type = self.ctx.inst(binder_type, ctx.as_slice());
                         let outer_scope_eager_setting = self.ctx.eager_mode;
                         if self.ctx.is_eager_reduce_app(arg) {
+                            self.forget_fast_facts();
                             self.ctx.eager_mode = true;
                         }
                         // `arg_type` and `binder_type` get swapped here to accommodate the 
                         // eager reduction branch in `def_eq` being focused on reducing the lhs.
                         self.assert_def_eq(binder_type, arg_type);
                         // replace the outer scope's setting before next iteration
+                        if self.ctx.eager_mode {
+                            self.forget_fast_facts();
+                        }
                         self.ctx.eager_mode = outer_scope_eager_setting;
                     }
                     ctx.push(arg);
@@ -724,6 +809,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // As the reference kernel's `infer_let`: check the body with a free variable that has a
         // value (unfolded lazily by `whnf`), so that `Nat` arithmetic on the variable is not
         // evaluated eagerly, then substitute the value back into the inferred type.
+        //
+        // This variable is made here, never taken from `canon_locals`, and it does not leave this call: the
+        // body it is substituted into is checked here, and `abstr` takes it back out of the inferred type
+        // before that type is returned. So no term outside this call holds it, and `let_vals`, which `whnf`
+        // reads to unfold it, cannot carry a canonical variable past the comparison that opened one.
         let x = self.ctx.mk_unique(binder_name, crate::expr::BinderStyle::Default, binder_type);
         self.tc_cache.let_vals.insert(x, val);
         let body = self.ctx.inst(body, &[x]);
@@ -811,6 +901,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let mut cursor = e;
         loop {
+            crate::util::pass::charge();
             let whnfd = self.whnf_no_unfolding(cursor);
             if let Some(reduce_nat_ok) = self.try_reduce_nat(whnfd) {
                 cursor = reduce_nat_ok;
@@ -831,6 +922,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(cached) = self.tc_cache.whnf_no_unfolding_cache.get(&e).copied() {
             return cached
         }
+        crate::util::pass::charge();
         let (e_fun, args) = self.ctx.unfold_apps(e);
         let (should_cache, eprime) = match self.ctx.read_expr(e_fun) {
             Proj { ty_name, idx, structure, .. } =>
@@ -915,14 +1007,135 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    /// The canonical variable for a binder of type `t2`, or a new one.
+    ///
+    /// In the fast pass two binders of one type share a variable, unless that variable already stands open
+    /// around this comparison: a body must never take the variable of a binder open around it. A question
+    /// asked under two binders of the same type is then one pair of pointers, which the caches can answer. In
+    /// the plain pass every binder gets its own variable, which is what the reference kernel does.
+    /// `held` collects the variables this comparison took, so that it can release them when it is over.
+    // `body1`, `body2` and `locals` are read by the capture check, which exists in test builds only.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn canonical_local(
+        &mut self,
+        t2: ExprPtr<'t>,
+        binder_name: NamePtr<'t>,
+        binder_style: crate::expr::BinderStyle,
+        body1: ExprPtr<'t>,
+        body2: ExprPtr<'t>,
+        locals: &[ExprPtr<'t>],
+        held: &mut Vec<ExprPtr<'t>>,
+    ) -> ExprPtr<'t> {
+        // None in eager mode either: what eager mode proves under a shared variable would stay in `eq_cache` for
+        // the binders of that type outside it (`test_resources/Crafted/eager`).
+        if !crate::util::pass::fast() || self.ctx.eager_mode {
+            return self.ctx.mk_unique(binder_name, binder_style, t2)
+        }
+        if let Some(l) = self.tc_cache.canon_locals.get(&t2).copied() {
+            // The guard: a variable that stands open is not taken again. A test control drops it
+            // (`canon_checks::reuse_open_locals`) to show the capture check firing; a release build has
+            // neither the control nor the check.
+            let free = self.tc_cache.open_locals.insert(l);
+            if free || self.open_locals_reused() {
+                #[cfg(test)]
+                self.assert_not_captured(l, body1, body2, locals);
+                if free {
+                    held.push(l);
+                }
+                return l
+            }
+            return self.ctx.mk_unique(binder_name, binder_style, t2)
+        }
+        let l = self.ctx.mk_unique(binder_name, binder_style, t2);
+        self.tc_cache.canon_locals.insert(t2, l);
+        self.tc_cache.open_locals.insert(l);
+        held.push(l);
+        l
+    }
+
+    /// Whether the guard that keeps an open canonical variable from being taken again is switched off. It is off
+    /// only in the test that shows the capture check firing; everywhere else this is `false` and costs nothing.
+    #[inline(always)]
+    fn open_locals_reused(&self) -> bool {
+        #[cfg(test)]
+        {
+            crate::util::canon_checks::reuse_open_locals()
+        }
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Does the free variable `needle` occur in `e`? Used by the capture check only.
+    #[cfg(test)]
+    fn occurs_fvar(&self, needle: ExprPtr<'t>, e: ExprPtr<'t>) -> bool {
+        let mut seen = crate::util::new_fx_hash_set::<ExprPtr<'t>>();
+        let mut todo = vec![e];
+        while let Some(z) = todo.pop() {
+            if z == needle {
+                return true
+            }
+            if !seen.insert(z) {
+                continue
+            }
+            match self.ctx.read_expr(z) {
+                App { fun, arg, .. } => {
+                    todo.push(fun);
+                    todo.push(arg)
+                }
+                Lambda { binder_type, body, .. } | Pi { binder_type, body, .. } => {
+                    todo.push(binder_type);
+                    todo.push(body)
+                }
+                Let { binder_type, val, body, .. } => {
+                    todo.push(binder_type);
+                    todo.push(val);
+                    todo.push(body)
+                }
+                Proj { structure, .. } => todo.push(structure),
+                Local { binder_type, .. } => todo.push(binder_type),
+                _ => (),
+            }
+        }
+        false
+    }
+
+    /// The capture invariant, checked where a binder takes a canonical variable: the variable must not already be
+    /// free in the bodies this comparison is about to open, nor in a variable it has opened above. Switched on by
+    /// `canon_checks::capture`, so a test can run it over an export; off elsewhere, and absent from a release
+    /// build. A failure here is capture: two binders standing for different things under one variable.
+    #[cfg(test)]
+    fn assert_not_captured(
+        &self,
+        l: ExprPtr<'t>,
+        body1: ExprPtr<'t>,
+        body2: ExprPtr<'t>,
+        locals: &[ExprPtr<'t>],
+    ) {
+        if !crate::util::canon_checks::capture() {
+            return
+        }
+        crate::util::canon_checks::note_capture_asked();
+        if self.occurs_fvar(l, body1)
+            || self.occurs_fvar(l, body2)
+            || locals.iter().copied().any(|z| self.occurs_fvar(l, z))
+        {
+            crate::util::canon_checks::note_capture();
+            panic!("CAPTURE: a canonical variable was taken while free in the terms of this comparison")
+        }
+    }
+
     /// Lean's `is_def_eq_binding` (src/kernel/type_checker.cpp): compares the binder types that are
     /// not alpha-equivalent, and opens each binder that a body uses with a new free variable, of the
-    /// right-hand binder's name, style and type. A variable reused at each depth would make a
-    /// comparison repeated under binders the same query, answered from the caches, where Lean's
-    /// kernel decides it again and its closure switch rule counts it.
+    /// right-hand binder's name, style and type, except that a binder takes the variable its type already has
+    /// where that variable is not open around it: a comparison repeated under binders is then one query, answered
+    /// from the caches, where Lean's kernel decides it again and its closure switch rule counts it.
     #[allow(unused_parens)]
     fn def_eq_binder_aux(&mut self, mut x: ExprPtr<'t>, mut y: ExprPtr<'t>) -> Option<bool> {
         let mut locals = Vec::new();
+        // The canonical variables this comparison holds open, released when it is over. A variable is held from
+        // the moment this comparison takes it, so the next binder of the same type, beside it or in any body
+        // below it, gets its own: two binders that stand open at once never share a variable.
+        let mut held: Vec<ExprPtr<'t>> = Vec::new();
         while let (
             Pi { binder_type: t1, body: body1, .. },
             Pi { binder_name, binder_style, binder_type: t2, body: body2, .. },
@@ -937,6 +1150,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let t1 = self.ctx.inst(t1, locals.as_slice());
                 let t2 = self.ctx.inst(t2, locals.as_slice());
                 if !self.def_eq(t1, t2) {
+                    for l in held {
+                        self.tc_cache.open_locals.remove(&l);
+                    }
                     return Some(false)
                 }
                 t2_inst = Some(t2);
@@ -946,7 +1162,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     Some(t2) => t2,
                     None => self.ctx.inst(t2, locals.as_slice()),
                 };
-                self.ctx.mk_unique(binder_name, binder_style, t2)
+                // One variable per binder type in the fast pass, one per binder in the plain pass.
+                self.canonical_local(t2, binder_name, binder_style, body1, body2, locals.as_slice(), &mut held)
             } else {
                 // No body refers to this binder, so this placeholder is never substituted.
                 self.ctx.mk_sort(self.ctx.zero())
@@ -957,7 +1174,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let x = self.ctx.inst(x, locals.as_slice());
         let y = self.ctx.inst(y, locals.as_slice());
-        Some(self.def_eq(x, y))
+        let r = self.def_eq(x, y);
+        for l in held {
+            self.tc_cache.open_locals.remove(&l);
+        }
+        Some(r)
     }
 
     /// `x.i =?= y.i` by their structures, as the reference kernel's
@@ -1024,10 +1245,29 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// recorded (`cache_success`), identical terms included, as `is_def_eq` records it. A pair
     /// accepted by a quick check, which compares binders, can cost as much to accept again as one
     /// accepted after reduction, and each recorded pair counts toward the closure's switch rule.
+    ///
+    /// In the fast pass a pair answered `false` is recorded too, which Lean's kernel does only for the
+    /// congruence pair of lazy delta reduction (`cache_failure`, type_checker.cpp:1185). A `false` is not a fact
+    /// about the environment alone: this checker learns pairs as it goes (`cache_success`, the closure), the
+    /// answer can rest on a reduction that another cache has since cut short, and `ctx.eager_mode` changes what
+    /// `decide_def_eq` may do, which is why that setting is in the key. A record can therefore refuse a pair
+    /// this checker would otherwise accept, and nothing here tries to tell those cases apart. Instead records
+    /// exist in the fast pass alone, which runs only for a declaration that reached the plain pass's limit, and a
+    /// record costs one step as any other entry into `decide_def_eq` does. A fast pass that fails is thrown away
+    /// and the declaration is checked again with the reference rules (`ExportFile::check_declar`), so no refusal
+    /// rests on a record.
     pub fn def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
+        let key = (SortedPair::new(x, y), self.ctx.eager_mode);
+        if crate::util::pass::fast() && self.tc_cache.false_cache.contains(&key) {
+            crate::util::pass::charge();
+            self.tc_cache.core_steps += 1;
+            return false
+        }
         let r = self.decide_def_eq(x, y);
         if r {
             self.cache_success(x, y);
+        } else if crate::util::pass::fast() {
+            self.tc_cache.false_cache.insert(key);
         }
         r
     }
@@ -1036,10 +1276,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// Lean's kernel calls it directly, recording no pair, from `is_def_eq_offset`, the numeral
     /// reductions of `lazy_delta_reduction`, `lazy_delta_proj_reduction`, its own second `whnf_core`,
     /// `try_string_lit_expansion_core` and `is_def_eq_unit_like`; their counterparts here call this.
-    /// It remembers no failed query, as Lean's kernel remembers failures only of the argument
-    /// comparison in lazy delta reduction (`failed_before`, here `failure_cache_contains`).
+    /// Lean's kernel remembers failures only of the argument comparison in lazy delta reduction
+    /// (`failed_before`, here `failure_cache_contains`); `def_eq` above remembers every failed pair, which is
+    /// what keeps a proof whose sub-questions repeat from deciding each of them again. A remembered failure is
+    /// not a fact that stands for the rest of the declaration, and `def_eq` says there what keeps it from
+    /// refusing a pair this checker would now accept.
     fn decide_def_eq(&mut self, x: ExprPtr<'t>, y: ExprPtr<'t>) -> bool {
         self.tc_cache.core_steps += 1;
+        crate::util::pass::charge();
         if let Some(easy) = self.def_eq_quick_check(x, y) {
             return easy
         }
@@ -1379,6 +1623,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// to continue unfolding.
     fn lazy_delta_step(&mut self, mut x: ExprPtr<'t>, mut y: ExprPtr<'t>) -> DeltaResult<'t> {
         loop {
+            crate::util::pass::charge();
             if let Some(r) = self.delta_try_nat(x, y) {
                 return r
             }
