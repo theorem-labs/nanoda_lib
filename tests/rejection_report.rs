@@ -9,8 +9,13 @@ fn check(config: &str, export: &str) -> Output {
 }
 
 fn check_with_targets(config: &str, export: &str, targets: &str) -> Output {
+    report(config, export, targets, &[])
+}
+
+fn report(config: &str, export: &str, targets: &str, extra: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nanoda_bin"))
         .args([config, "--report-rejections", targets])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -147,4 +152,100 @@ fn a_dotted_name_does_not_match_a_single_quoted_component() {
     assert_eq!(matching.status.code(), Some(1), "{matching:?}");
     let report: Value = serde_json::from_slice(&matching.stdout).unwrap();
     assert_eq!(report["targets"], json!([{"name": "«Alias.healthy»", "verdict": "accepted"}]));
+}
+
+#[test]
+fn help_describes_report_protocol_two() {
+    for flag in ["-h", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nanoda_bin")).arg(flag).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("### Reporting mode (report protocol 2)"), "{help}");
+        assert!(help.contains("`nanoda_bin --report-rejections-version` prints `2`"), "{help}");
+        assert!(help.contains("`targets`: one entry for each requested name"), "{help}");
+    }
+}
+
+#[test]
+fn fail_fast_gives_no_report_on_the_first_rejection() {
+    let request = "test_resources/RejectionReport/healthy-target.json";
+    let valid = EXPORT.lines().filter(|line| !line.contains("\"value\":1")).collect::<Vec<_>>().join("\n");
+    for config in ["test_resources/RejectionReport/serial.json", "test_resources/RejectionReport/parallel.json"] {
+        // Without it, the rejections are reported and the requested target is accepted.
+        let full = report(config, EXPORT, request, &[]);
+        assert_eq!(full.status.code(), Some(1), "{full:?}");
+        let report_value: Value = serde_json::from_slice(&full.stdout).unwrap();
+        assert_eq!(report_value["targets"], json!([{"name": "healthy", "verdict": "accepted"}]));
+        // With it, the first rejection stops the check, also when every requested target would be accepted.
+        let fast = report(config, EXPORT, request, &["--fail-fast"]);
+        assert_eq!(fast.status.code(), Some(2), "{fast:?}");
+        assert!(fast.stdout.is_empty(), "{fast:?}");
+        // An export with no rejection gives its complete report with or without it.
+        let clean = report(config, &valid, request, &["--fail-fast"]);
+        assert_eq!(clean.status.code(), Some(0), "{clean:?}");
+        let report_value: Value = serde_json::from_slice(&clean.stdout).unwrap();
+        assert_eq!(report_value["targets"], json!([{"name": "healthy", "verdict": "accepted"}]));
+    }
+}
+
+#[test]
+fn a_reference_to_an_axiom_the_policy_skipped_names_the_policy() {
+    // permitted_axioms leaves out `witness`, which `healthy` uses: the policy, not the export's order, removed it.
+    let output = check_with_targets("test_resources/RejectionReport/witness-not-permitted.json", EXPORT,
+                                    "test_resources/RejectionReport/healthy-target.json");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("'healthy' references 'witness', which is not declared before it, or is an axiom that \
+                             permitted_axioms does not admit"), "{stderr}");
+}
+
+// Real exports of the v4.36-machcsl-r24 toolchain (test_resources/KernelShapes/Shapes.lean says how they were made),
+// checked with the configuration production runs the checker with: the Nat and String extensions on (a real export
+// holds Nat literals, which the default configuration refuses) and unpermitted axioms skipped.
+fn shape_records(shape: &str) -> Vec<Value> {
+    std::fs::read_to_string(format!("test_resources/KernelShapes/{shape}.ndjson")).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn inductive_blocks(records: &[Value]) -> Vec<&Vec<Value>> {
+    records.iter().filter_map(|record| record["inductive"]["types"].as_array()).collect()
+}
+
+fn accepts_every_target(shape: &str, names: &[&str]) {
+    let export = std::fs::read_to_string(format!("test_resources/KernelShapes/{shape}.ndjson")).unwrap();
+    let request = format!("test_resources/KernelShapes/{shape}-targets.json");
+    let expected: Vec<Value> = names.iter().map(|name| json!({"name": name, "verdict": "accepted"})).collect();
+    for config in ["test_resources/KernelShapes/serial.json", "test_resources/KernelShapes/parallel.json"] {
+        let output = check_with_targets(config, &export, &request);
+        assert_eq!(output.status.code(), Some(0), "{shape} with {config}: {output:?}");
+        let report_value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report_value["targets"], json!(expected), "{shape} with {config}");
+        assert_eq!(report_value["rejections"], json!({}), "{shape} with {config}");
+    }
+}
+
+#[test]
+fn a_real_export_with_a_nested_inductive_is_accepted() {
+    let records = shape_records("nested");
+    let nested = inductive_blocks(&records).into_iter().flatten()
+        .filter(|ty| ty["numNested"].as_u64().is_some_and(|n| n > 0)).count();
+    assert_eq!(nested, 1, "the fixture must hold a nested inductive");
+    accepts_every_target("nested", &["Tree"]);
+}
+
+#[test]
+fn a_real_export_with_a_mutual_inductive_block_is_accepted() {
+    let records = shape_records("mutual");
+    let mutual = inductive_blocks(&records).into_iter().filter(|types| types.len() > 1).count();
+    assert_eq!(mutual, 1, "the fixture must hold a mutual inductive block");
+    accepts_every_target("mutual", &["Even", "Odd"]);
+}
+
+#[test]
+fn a_real_export_with_the_quotient_records_is_accepted() {
+    let records = shape_records("quot");
+    let quot = records.iter().filter(|record| record.get("quot").is_some()).count();
+    assert_eq!(quot, 4, "the fixture must hold Quot, Quot.mk, Quot.lift and Quot.ind");
+    accepts_every_target("quot", &["quotUse"]);
 }

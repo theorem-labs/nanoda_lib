@@ -700,7 +700,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
         &self, declaration: NamePtr<'a>, limit: usize, name: NamePtr<'a>, walk: &mut DependencyWalk<'a, '_>,
     ) -> Result<(), String> {
         let Some(index) = self.declars.get_index_of(&name).filter(|&index| index < limit) else {
-            return Err(format!("invalid export dependency: '{}' references '{}' before it is declared",
+            return Err(format!("invalid export dependency: '{}' references '{}', which is not declared before it, or is \
+                                an axiom that permitted_axioms does not admit",
                                self.name_to_string(declaration), self.name_to_string(name)));
         };
         walk.dependencies.push(index);

@@ -12,8 +12,28 @@ The binary takes the path to a JSON configuration file that describes the inputs
 
 Export files can be created with [lean4export](https://github.com/leanprover/lean4export).
 
-`nanoda_bin CONFIG --report-rejections` checks all declarations and writes one JSON object on standard output, such as `{"failed":["Example.bad"]}`. The names use the export's dotted spelling, without identifier escaping. An empty array gives exit status 0. A nonempty array gives status 1. An error that prevents a complete check gives a different nonzero status and no report. This mode does not run the pretty printer.
-Reporting mode requires a single export metadata header as the first record, in a numbered `3.1.x` format.
+### Reporting mode (report protocol 2)
+
+`nanoda_bin CONFIG --report-rejections TARGETS [--fail-fast]` checks the export and writes one JSON object on standard output. `nanoda_bin --report-rejections-version` prints `2`, the version of this protocol.
+
+TARGETS is a file that holds a JSON array of declaration names, such as `["Nat.add_comm", "«Alias.healthy»"]`. Spell each name as Lean prints it: dot-separated components, with a component quoted in `«»` when it is not a plain identifier. `"Alias.healthy"` is the two components `Alias` and `healthy`, and `"«Alias.healthy»"` is one component that holds a dot.
+
+The report has three fields:
+
+- `export_sha256`: the SHA-256 of the exact export bytes the checker read. A `sha256sum` program must be on `PATH`.
+- `targets`: one entry for each requested name, in the order of TARGETS. Its `verdict` is `accepted` (the kernel installed the declaration), `rejected` (the declaration failed its own check, and `root` is its own name), or `skipped` (the declaration was not checked because a declaration it depends on was rejected, and `root` names that rejected declaration).
+- `rejections`: each rejected declaration of the export, requested or not, with its diagnostic. Each `root` in `targets` is a key of this map.
+
+Exit status:
+
+- 0: a complete report, and the export has no rejected declaration. So every requested target is `accepted`.
+- 1: a complete report, and the export has at least one rejected declaration. A requested target can still be `accepted`.
+- 2: no report on standard output. This occurs when a requested name is missing from the export, given twice, or not a valid name; when the export, the configuration or TARGETS cannot be read; when an exported derived record (a recursor or a quotient record) differs from the one the checker reconstructs; or when the check stops.
+- Any other status, such as 134 when a checking worker overflows its stack, also means that there is no report.
+
+With `--fail-fast`, the first rejected declaration stops the check: the exit status is 2 and there is no report, also when every requested target would be `accepted`. Without it, the check continues past rejections and reports each one.
+
+Reporting mode requires a single export metadata header as the first record, in a numbered `3.1.x` format. It does not run the pretty printer.
 
 ## Using the library
 
