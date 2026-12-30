@@ -157,18 +157,28 @@ fn a_dotted_name_does_not_match_a_single_quoted_component() {
 
 #[test]
 fn a_numeric_component_is_spelled_bare_and_a_quoted_one_is_a_string() {
-    // `healthy` becomes `first.17`: its last component is the number 17 (a num name record), not the string "17".
+    // `healthy` becomes `first.17` twice: once with the number 17 as its last component (a num name record), and once
+    // with the string "17" (a str name record). Each spelling names one of them and is missing from the other export.
     let healthy = "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"healthy\"}}";
     assert_eq!(EXPORT.matches(healthy).count(), 1);
-    let export = EXPORT.replace(healthy, "{\"in\":4,\"num\":{\"i\":17,\"pre\":3}}");
     let config = "test_resources/RejectionReport/serial.json";
-    let bare = check_with_targets(config, &export, "test_resources/RejectionReport/numeric-target.json");
-    assert_eq!(bare.status.code(), Some(1), "{bare:?}");
-    let report: Value = serde_json::from_slice(&bare.stdout).unwrap();
-    assert_eq!(report["targets"], json!([{"name": "first.17", "verdict": "accepted"}]));
-    let quoted = check_with_targets(config, &export, "test_resources/RejectionReport/quoted-numeric-target.json");
-    assert_eq!(quoted.status.code(), Some(2), "{quoted:?}");
-    assert!(quoted.stdout.is_empty(), "{quoted:?}");
+    let bare = "test_resources/RejectionReport/numeric-target.json";
+    let quoted = "test_resources/RejectionReport/quoted-numeric-target.json";
+    for (record, found, missing, printed) in [
+        ("{\"in\":4,\"num\":{\"i\":17,\"pre\":3}}", bare, quoted, "first.17"),
+        ("{\"in\":4,\"str\":{\"pre\":3,\"str\":\"17\"}}", quoted, bare, "first.«17»"),
+    ] {
+        let export = EXPORT.replace(healthy, record);
+        let output = check_with_targets(config, &export, found);
+        assert_eq!(output.status.code(), Some(1), "{record}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["targets"], json!([{"name": printed, "verdict": "accepted"}]), "{record}");
+        let output = check_with_targets(config, &export, missing);
+        assert_eq!(output.status.code(), Some(2), "{record}: {output:?}");
+        assert!(output.stdout.is_empty(), "{record}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("is missing from the export"), "{record}: {stderr}");
+    }
 }
 
 #[test]
