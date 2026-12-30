@@ -28,7 +28,7 @@ Exit status:
 
 - 0: a complete report, and the export has no rejected declaration. So every requested target is `accepted`.
 - 1: a complete report, and the export has at least one rejected declaration. A requested target can still be `accepted`.
-- 2: no report on standard output. This occurs when a requested name is missing from the export, given twice, or not a valid name; when the export, the configuration or TARGETS cannot be read; when an exported derived record (a recursor or a quotient record) differs from the one the checker reconstructs; or when the check stops.
+- 2: no report on standard output. This occurs when a requested name is missing from the export, given twice, or not a valid name; when the export, the configuration or TARGETS cannot be read; when an exported derived record (a recursor or a quotient record) differs from the one the checker reconstructs; when an inductive block or the quotient records fail the kernel's own checks, because only axioms, definitions, theorems and opaque constants are ever reported `rejected`; or when the check stops.
 - Any other status, such as 134 when a checking worker overflows its stack, also means that there is no report.
 
 With `--fail-fast`, the first rejected declaration stops the check: the exit status is 2 and there is no report, also when every requested target would be `accepted`. Without it, the check continues past rejections and reports each one.
