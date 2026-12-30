@@ -156,6 +156,22 @@ fn a_dotted_name_does_not_match_a_single_quoted_component() {
 }
 
 #[test]
+fn a_numeric_component_is_spelled_bare_and_a_quoted_one_is_a_string() {
+    // `healthy` becomes `first.17`: its last component is the number 17 (a num name record), not the string "17".
+    let healthy = "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"healthy\"}}";
+    assert_eq!(EXPORT.matches(healthy).count(), 1);
+    let export = EXPORT.replace(healthy, "{\"in\":4,\"num\":{\"i\":17,\"pre\":3}}");
+    let config = "test_resources/RejectionReport/serial.json";
+    let bare = check_with_targets(config, &export, "test_resources/RejectionReport/numeric-target.json");
+    assert_eq!(bare.status.code(), Some(1), "{bare:?}");
+    let report: Value = serde_json::from_slice(&bare.stdout).unwrap();
+    assert_eq!(report["targets"], json!([{"name": "first.17", "verdict": "accepted"}]));
+    let quoted = check_with_targets(config, &export, "test_resources/RejectionReport/quoted-numeric-target.json");
+    assert_eq!(quoted.status.code(), Some(2), "{quoted:?}");
+    assert!(quoted.stdout.is_empty(), "{quoted:?}");
+}
+
+#[test]
 fn help_describes_report_protocol_two() {
     for flag in ["-h", "--help"] {
         let output = Command::new(env!("CARGO_BIN_EXE_nanoda_bin")).arg(flag).output().unwrap();

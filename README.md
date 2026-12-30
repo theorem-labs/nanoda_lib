@@ -16,7 +16,7 @@ Export files can be created with [lean4export](https://github.com/leanprover/lea
 
 `nanoda_bin CONFIG --report-rejections TARGETS [--fail-fast]` checks the export and writes one JSON object on standard output. `nanoda_bin --report-rejections-version` prints `2`, the version of this protocol.
 
-TARGETS is a file that holds a JSON array of declaration names, such as `["Nat.add_comm", "«Alias.healthy»"]`. Spell each name as Lean prints it: dot-separated components, with a component quoted in `«»` when it is not a plain identifier. `"Alias.healthy"` is the two components `Alias` and `healthy`, and `"«Alias.healthy»"` is one component that holds a dot.
+TARGETS is a file that holds a JSON array of declaration names, such as `["Nat.add_comm", "«Alias.healthy»"]`. Spell each name as Lean prints it: dot-separated components. A numeric component stays bare: `"Foo.17"` is `Foo` and the number 17. A string component is quoted in `«»` when it is not a plain identifier, for example when it holds a dot or white space, is empty, or starts with a digit. So `"Alias.healthy"` is the two components `Alias` and `healthy`, `"«Alias.healthy»"` is one component that holds a dot, and `"Foo.«17»"` ends in the string `17`, so it does not name `Foo.17`.
 
 The report has three fields:
 
@@ -29,7 +29,7 @@ Exit status:
 - 0: a complete report, and the export has no rejected declaration. So every requested target is `accepted`.
 - 1: a complete report, and the export has at least one rejected declaration. A requested target can still be `accepted`.
 - 2: no report on standard output. This occurs when a requested name is missing from the export, given twice, or not a valid name; when the export, the configuration or TARGETS cannot be read; when an exported derived record (a recursor or a quotient record) differs from the one the checker reconstructs; when an inductive block or the quotient records fail the kernel's own checks, because only axioms, definitions, theorems and opaque constants are ever reported `rejected`; or when the check stops.
-- Any other status, such as 134 when a checking worker overflows its stack, also means that there is no report.
+- Any other status: discard standard output. The process can end abnormally after it writes a complete report (killed by a signal as it exits, it leaves the whole report on standard output), and a status such as 134, when a checking worker overflows its stack, comes with no report. So a caller reads a report only after exit status 0 or 1.
 
 With `--fail-fast`, the first rejected declaration stops the check: the exit status is 2 and there is no report, also when every requested target would be `accepted`. Without it, the check continues past rejections and reports each one.
 
