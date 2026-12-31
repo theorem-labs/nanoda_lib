@@ -17,6 +17,10 @@ pub(crate) const LOCAL_HASH: u64 = 211;
 pub(crate) const STRING_LIT_HASH: u64 = 1493;
 pub(crate) const NAT_LIT_HASH: u64 = 1583;
 
+fn next_binder(depth: u16) -> u16 {
+    depth.checked_add(1).unwrap_or_else(|| crate::tc::reject!("binder depth exceeds the supported range"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expr<'a> {
     /// A string literal with a pointer to a utf-8 string.
@@ -207,10 +211,12 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
             if let Pi { body, .. } = self.read_expr(e) {
                 e = body
             } else {
-                panic!()
+                crate::tc::reject!("inductive container is missing a parameter binder");
             }
         }
-        self.inst(e, &all_args[0..n])
+        let args = all_args.get(..n)
+            .unwrap_or_else(|| crate::tc::reject!("inductive container is missing a parameter argument"));
+        self.inst(e, args)
     }
 
     /// Instantiate `e` with the substitutions in `substs`
@@ -300,18 +306,18 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 }
                 Pi { binder_name, binder_style, binder_type, body, .. } => {
                     let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
+                    let body = self.abstr_aux_levels(body, start_pos, next_binder(num_open_binders));
                     self.mk_pi(binder_name, binder_style, binder_type, body)
                 }
                 Lambda { binder_name, binder_style, binder_type, body, .. } => {
                     let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
+                    let body = self.abstr_aux_levels(body, start_pos, next_binder(num_open_binders));
                     self.mk_lambda(binder_name, binder_style, binder_type, body)
                 }
                 Let { binder_name, binder_type, val, body, nondep, .. } => {
                     let binder_type = self.abstr_aux_levels(binder_type, start_pos, num_open_binders);
                     let val = self.abstr_aux_levels(val, start_pos, num_open_binders);
-                    let body = self.abstr_aux_levels(body, start_pos, num_open_binders + 1);
+                    let body = self.abstr_aux_levels(body, start_pos, next_binder(num_open_binders));
                     self.mk_let(binder_name, binder_type, val, body, nondep)
                 }
                 StringLit { .. } | NatLit { .. } => panic!(),
@@ -347,7 +353,11 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                     .iter()
                     .rev()
                     .position(|x| *x == e)
-                    .map(|pos| self.mk_var(u16::try_from(pos).unwrap() + offset))
+                    .map(|pos| {
+                        let index = u16::try_from(pos).ok().and_then(|pos| pos.checked_add(offset))
+                            .unwrap_or_else(|| crate::tc::reject!("bound variable index exceeds the supported range"));
+                        self.mk_var(index)
+                    })
                     .unwrap_or(e),
                 App { fun, arg, .. } => {
                     let fun = self.abstr_aux(fun, locals, offset);
@@ -356,18 +366,18 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 }
                 Pi { binder_name, binder_style, binder_type, body, .. } => {
                     let binder_type = self.abstr_aux(binder_type, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
+                    let body = self.abstr_aux(body, locals, next_binder(offset));
                     self.mk_pi(binder_name, binder_style, binder_type, body)
                 }
                 Lambda { binder_name, binder_style, binder_type, body, .. } => {
                     let binder_type = self.abstr_aux(binder_type, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
+                    let body = self.abstr_aux(body, locals, next_binder(offset));
                     self.mk_lambda(binder_name, binder_style, binder_type, body)
                 }
                 Let { binder_name, binder_type, val, body, nondep, .. } => {
                     let binder_type = self.abstr_aux(binder_type, locals, offset);
                     let val = self.abstr_aux(val, locals, offset);
-                    let body = self.abstr_aux(body, locals, offset + 1);
+                    let body = self.abstr_aux(body, locals, next_binder(offset));
                     self.mk_let(binder_name, binder_type, val, body, nondep)
                 }
                 StringLit { .. } | NatLit { .. } => panic!(),
@@ -452,7 +462,8 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         } else { 
             self.expr_cache.subst_cache.clear(); 
         } 
-        assert_eq!(self.read_levels(ks).len(), self.read_levels(vs).len());
+        crate::tc::require!(self.read_levels(ks).len() == self.read_levels(vs).len(),
+            "universe argument count differs from the declaration");
         let out = self.subst_aux(e, ks, vs);
         self.expr_cache.dsubst_cache.insert((e, ks, vs), out);
         out
@@ -818,7 +829,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     pub(crate) fn pi_telescope_size(&self, mut e: ExprPtr<'t>) -> u16 {
         let mut size = 0u16;
         while let Pi { body, .. } = self.read_expr(e) {
-            size += 1;
+            size = next_binder(size);
             e = body;
         }
         size

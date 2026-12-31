@@ -8,9 +8,32 @@ This is an external type checker for the [Lean 4](https://lean-lang.org/) progra
 
 Either run the binary directly through cargo `cargo run --release -- <path_to_config>`, or build the binary using `cargo build --release`, then run the built binary, passing a path to a [configuration](#configuration-file). Building with cargo should just work on all modern platforms without requiring additional build steps.
 
-The binary takes a single argument, which is a path to a json configuration file describing the resource locations and desired options needed to run the type checker. Export files can be streamed via stdin rather than by file path by setting the configuration option `use_stdin: true`, at which point the executable will expect to receive the contents of the export file via stdin.
+The binary takes the path to a JSON configuration file that describes the inputs and options. Set `use_stdin: true` to stream the export on standard input.
 
 Export files can be created with [lean4export](https://github.com/leanprover/lean4export).
+
+### Reporting mode (report protocol 2)
+
+`nanoda_bin CONFIG --report-rejections TARGETS [--fail-fast]` checks the export and writes one JSON object on standard output. `nanoda_bin --report-rejections-version` prints `2`, the version of this protocol.
+
+TARGETS is a file that holds a JSON array of declaration names, such as `["Nat.add_comm", "«Alias.healthy»"]`. Spell each name as Lean prints it: dot-separated components. A numeric component stays bare: `"Foo.17"` is `Foo` and the number 17. A string component is quoted in `«»` when it is not a plain identifier, for example when it holds a dot or white space, is empty, or starts with a digit. So `"Alias.healthy"` is the two components `Alias` and `healthy`, `"«Alias.healthy»"` is one component that holds a dot, and `"Foo.«17»"` ends in the string `17`, so it does not name `Foo.17`.
+
+The report has three fields:
+
+- `export_sha256`: the SHA-256 of the exact export bytes the checker read. A `sha256sum` program must be on `PATH`.
+- `targets`: one entry for each requested name, in the order of TARGETS. Its `verdict` is `accepted` (the kernel installed the declaration), `rejected` (the declaration failed its own check, and `root` is its own name), or `skipped` (the declaration was not checked because a declaration it depends on was rejected, and `root` names that rejected declaration).
+- `rejections`: each rejected declaration of the export, requested or not, with its diagnostic. Each `root` in `targets` is a key of this map.
+
+Exit status:
+
+- 0: a complete report, and the export has no rejected declaration. So every requested target is `accepted`.
+- 1: a complete report, and the export has at least one rejected declaration. A requested target can still be `accepted`.
+- 2: no report on standard output. This occurs when a requested name is missing from the export, given twice, or not a valid name; when the export, the configuration or TARGETS cannot be read; when an exported derived record (a recursor or a quotient record) differs from the one the checker reconstructs; when an inductive block or the quotient records fail the kernel's own checks, because only axioms, definitions, theorems and opaque constants are ever reported `rejected`; or when the check stops.
+- Any other status: discard standard output. The process can end abnormally after it writes a complete report (killed by a signal as it exits, it leaves the whole report on standard output), and a status such as 134, when a checking worker overflows its stack, comes with no report. So a caller reads a report only after exit status 0 or 1.
+
+With `--fail-fast`, the first rejected declaration stops the check: the exit status is 2 and there is no report, also when every requested target would be `accepted`. Without it, the check continues past rejections and reports each one.
+
+Reporting mode requires a single export metadata header as the first record, in a numbered `3.1.x` format. It does not run the pretty printer.
 
 ## Using the library
 

@@ -1,7 +1,6 @@
 use crate::util::{ExprPtr, FxHashMap, FxIndexMap, LevelsPtr, NamePtr};
 use std::sync::Arc;
 use serde::Deserialize;
-use std::collections::HashSet;
 
 /// Reducibility hints accompany definitions; used to determine how
 /// to unfold expressions in order to most efficiently proceed.
@@ -69,9 +68,9 @@ pub struct InductiveData<'a> {
     pub(crate) info: DeclarInfo<'a>,
     /// `true` when recursive (that is, the inductive type appears as an argument in a constructor).
     pub(crate) is_recursive: bool,
-    /// `true` when this typs is a nested inductive
-    #[allow(dead_code)]
-    pub(crate) is_nested: bool,
+    /// Number of auxiliary inductive types generated during nested specialization.
+    pub(crate) num_nested: usize,
+    pub(crate) is_reflexive: bool,
     /// All inductive types in a mutual block must have the same parameters, though this
     /// does not exactly hold for nested inductives.
     pub(crate) num_params: u16,
@@ -90,12 +89,15 @@ impl<'a> InductiveData<'a> {
         self.info.name == temp.info.name &&
         self.num_params == temp.num_params &&
         self.num_indices == temp.num_indices &&
-        self.is_nested == temp.is_nested &&
-        (self.all_ctor_names.iter().collect::<HashSet<_>>() == temp.all_ctor_names.iter().collect::<HashSet<_>>()) &&
-        if temp.is_nested {
-            self.all_ind_names.iter().collect::<HashSet<_>>().is_subset(&temp.all_ind_names.iter().collect::<HashSet<_>>())
+        self.num_nested == temp.num_nested &&
+        self.is_recursive == temp.is_recursive &&
+        self.is_reflexive == temp.is_reflexive &&
+        self.info.uparams == temp.info.uparams &&
+        self.all_ctor_names == temp.all_ctor_names &&
+        if temp.num_nested != 0 {
+            temp.all_ind_names.starts_with(&self.all_ind_names)
         } else {
-            self.all_ind_names.iter().collect::<HashSet<_>>() == temp.all_ind_names.iter().collect::<HashSet<_>>()
+            self.all_ind_names == temp.all_ind_names
         }
     }
 }
@@ -127,6 +129,7 @@ pub struct ConstructorData<'a> {
 impl<'a> ConstructorData<'a> {
     pub fn aux_data_ck(&self, other: &Self) -> bool {
         self.info.name == other.info.name &&
+        self.info.uparams == other.info.uparams &&
         self.inductive_name == other.inductive_name &&
         self.ctor_idx == other.ctor_idx &&
         self.num_params == other.num_params &&
@@ -150,7 +153,8 @@ pub struct RecursorData<'a> {
 impl<'a> RecursorData<'a> {
     /// Compute the index in the recursor's type (in the telescope) where the major premise is located. 
     pub fn major_idx(&self) -> usize {
-        (self.num_params + self.num_motives + self.num_minors + self.num_indices) as usize
+        usize::from(self.num_params) + usize::from(self.num_motives)
+            + usize::from(self.num_minors) + usize::from(self.num_indices)
     }
     
     pub fn aux_data_ck(&self, other: &Self) -> bool {
@@ -160,7 +164,7 @@ impl<'a> RecursorData<'a> {
         self.num_minors == other.num_minors &&
         self.is_k == other.is_k &&
         self.info.name == other.info.name &&
-        (self.all_inductives.iter().collect::<HashSet<_>>() == other.all_inductives.iter().collect::<HashSet<_>>())
+        self.all_inductives == other.all_inductives
     }
 }
 
@@ -177,6 +181,10 @@ impl<'a> Declar<'a> {
             | Recursor(RecursorData { info, .. })
             | Opaque { info, .. } => info,
         }
+    }
+
+    pub(crate) fn is_derived(&self) -> bool {
+        matches!(self, Self::Inductive(_) | Self::Constructor(_) | Self::Recursor(_) | Self::Quot { .. })
     }
 }
 
@@ -219,6 +227,7 @@ pub struct Env<'x, 'a: 'x> {
     declars: &'a FxIndexMap<NamePtr<'a>, Declar<'a>>,
     /// Used for checking nested inductives.
     temp_declars: Option<&'x FxIndexMap<NamePtr<'a>, Declar<'a>>>,
+    verified_derived: Option<&'x DeclarMap<'a>>,
     #[allow(dead_code)]
     pub(crate) notation: &'a FxHashMap<NamePtr<'a>, Notation<'a>>,
     /// `cutoff` is used to mark the end of what should be the "visible" environment.
@@ -250,13 +259,27 @@ impl<'x, 'a: 'x> Env<'x, 'a> {
             EnvLimit::PpUnlimited => declars.len(),
             EnvLimit::ByName(n) => declars.get_index_of(&n).unwrap_or(0),
         };
-        Self { declars, cutoff, temp_declars, notation }
+        Self { declars, cutoff, temp_declars, verified_derived: None, notation }
     }
 
-    /// Retrieve a declaration by first checking the contents of any temporary extension,
-    /// then checking the persistent environment.
+    pub(crate) fn with_verified_derived(mut self, declars: &'x DeclarMap<'a>) -> Self {
+        self.verified_derived = Some(declars);
+        self
+    }
+
     pub fn get_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> {
-        self.temp_declars.as_ref().and_then(|ext| ext.get(n)).or_else(|| self.get_old_declar(n))
+        if let Some(declaration) = self.get_temp_declar(n) {
+            return Some(declaration);
+        }
+        let declaration = self.get_old_declar(n)?;
+        match self.verified_derived {
+            Some(verified) if declaration.is_derived() => verified.get(n),
+            _ => Some(declaration),
+        }
+    }
+
+    pub(crate) fn has_unavailable_derived(&self, n: &NamePtr<'a>) -> bool {
+        self.verified_derived.is_some() && self.get_old_declar(n).is_some_and(Declar::is_derived)
     }
 
     /// Get a declaration, only looking in the temporary extension.

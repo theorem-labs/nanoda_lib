@@ -1,0 +1,9 @@
+quot Quot Eq @ctors:Eq
+quot Quot.mk Quot
+quot Quot.lift Quot.mk
+quot Quot.ind Quot.lift
+literal nat Nat Nat.zero Nat.succ
+literal string String String.ofList Char Char.ofNat List List.nil List.cons Nat Nat.zero Nat.succ
+projection structure @structure @ctors:structure
+reducer Nat.beq Bool Bool.true Bool.false
+reducer Nat.ble Bool Bool.true Bool.false
