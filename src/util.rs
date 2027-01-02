@@ -226,7 +226,11 @@ pub struct ExportFile<'p> {
     pub config: Config,
     // Information used for setting EnvLimit during inductive checking.
     pub mutual_block_sizes: FxHashMap<NamePtr<'p>, (usize, usize)>,
-    pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>
+    pub ind_name_to_recursor_names: FxHashMap<NamePtr<'p>, FxHashSet<NamePtr<'p>>>,
+    /// The declarations (positions in `declars`) whose verdict a set of accepted declarations must not record:
+    /// decided by the fast pass or the plain pass without a limit, or by the plain pass above half of one of its
+    /// limits (`check_declar`). `None`, a declaration not in `declars`, stands for every declaration.
+    pub unrecordable: std::sync::Mutex<Vec<Option<usize>>>,
 }
 
 impl<'p> ExportFile<'p> {
@@ -1266,6 +1270,37 @@ pub struct Config {
     /// This is checked so as to be mutually exclusive with any of the axiom allow list/whitelist features.
     #[serde(default)]
     pub unsafe_permit_all_axioms: bool,
+
+    /// Declaration verdicts (declverdicts.rs). "shadow": check every declaration, and report which ones `accepted_set` would
+    /// let the checker skip and whether each fresh check agrees. "skip": leave those unchecked. Absent: neither.
+    #[serde(default)]
+    pub decl_verdicts: Option<String>,
+    /// The set that an earlier run of this checker wrote (`accepted_out`). Unreadable, truncated, or written by
+    /// another identity: every declaration is checked, and the report says why.
+    #[serde(default)]
+    pub accepted_set: Option<PathBuf>,
+    /// Where to write this run's accepted set.
+    #[serde(default)]
+    pub accepted_out: Option<PathBuf>,
+    /// The identity that trusted code (the grader, outside the sandbox) computed for this checker. If given and
+    /// different from the identity this process computes, the set is refused and everything is checked.
+    #[serde(default)]
+    pub expected_identity: Option<String>,
+    /// The SHA-256 (hex) of the set file, handed over by trusted code. If given and different, the set is refused.
+    #[serde(default)]
+    pub accepted_set_sha256: Option<String>,
+    /// Print this configuration's identity (`declverdicts::identity`) and exit 0, without reading the export. Trusted
+    /// code runs this outside the sandbox to name the set's store folder.
+    #[serde(default)]
+    pub print_identity: bool,
+    /// The sample (skip mode): a declaration that the set would skip is checked anyway when the first 8 bytes of
+    /// SHA-256(seed ++ key A), big-endian, are below `sample_percent` * 2^64 / 100. `sample_seed`: 64 hex digits;
+    /// `sample_percent`: an integer from 0 to 100. Both or neither. Read as any JSON value, so that a bad value
+    /// refuses the set (everything checked) instead of failing the run.
+    #[serde(default)]
+    pub sample_seed: Option<serde_json::Value>,
+    #[serde(default)]
+    pub sample_percent: Option<serde_json::Value>,
 }
 
 impl TryFrom<&Path> for Config {

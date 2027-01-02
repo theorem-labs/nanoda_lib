@@ -9,3 +9,4 @@ mod def_eq;
 mod stack;
 mod closure;
 mod passes;
+mod declverdicts;

@@ -256,42 +256,74 @@ impl<'x, 'a: 'x> Env<'x, 'a> {
     /// Retrieve a declaration by first checking the contents of any temporary extension,
     /// then checking the persistent environment.
     pub fn get_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> {
-        self.temp_declars.as_ref().and_then(|ext| ext.get(n)).or_else(|| self.get_old_declar(n))
+        match self.temp_declars.as_ref().and_then(|ext| ext.get(n)) {
+            Some(d) => {
+                crate::declverdicts::note_temp_read();
+                Some(d)
+            }
+            None => self.get_old_declar(n),
+        }
     }
 
     /// Get a declaration, only looking in the temporary extension.
     pub fn get_temp_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> {
-        self.temp_declars.as_ref().and_then(|ext| ext.get(n))
+        let d = self.temp_declars.as_ref().and_then(|ext| ext.get(n));
+        if d.is_some() {
+            crate::declverdicts::note_temp_read();
+        }
+        d
     }
 
     /// Get a declaration, bypassing the temporary extension, only searching in
-    /// the persistent set of declarations.
+    /// the persistent set of declarations. The read trace (declverdicts.rs, DECLVERDICTS_TRACE) notes the
+    /// entry's header (kind, universe parameters, type) as read by the current check.
     pub fn get_old_declar(&self, n: &NamePtr<'a>) -> Option<&Declar<'a>> { 
         let (idx, _, v) = self.declars.get_full(n)?;
         if idx < self.cutoff {
+            crate::declverdicts::note_read(idx, crate::declverdicts::PART_HEAD);
             Some(v)
         } else {
             None
         }
     }
 
+    /// The read trace: the current check reads `part` of the persistent entry `n` (if it is one).
+    fn note_part(&self, n: &NamePtr<'a>, part: u8) {
+        if crate::declverdicts::trace_on() {
+            if let Some(idx) = self.declars.get_index_of(n) {
+                if idx < self.cutoff && self.temp_declars.as_ref().and_then(|ext| ext.get(n)).is_none() {
+                    crate::declverdicts::note_read(idx, part);
+                }
+            }
+        }
+    }
+
     pub fn get_inductive(&self, n: &NamePtr<'a>) -> Option<&InductiveData<'a>> {
         match self.get_declar(n) {
-            Some(Declar::Inductive(i)) => Some(i),
+            Some(Declar::Inductive(i)) => {
+                self.note_part(n, crate::declverdicts::PART_RULE);
+                Some(i)
+            }
             _ => None,
         }
     }
 
     pub fn get_recursor(&self, n: &NamePtr<'a>) -> Option<&RecursorData<'a>> {
         match self.get_declar(n) {
-            Some(Declar::Recursor(r)) => Some(r),
+            Some(Declar::Recursor(r)) => {
+                self.note_part(n, crate::declverdicts::PART_RULE);
+                Some(r)
+            }
             _ => None,
         }
     }
 
     pub fn get_constructor(&self, n: &NamePtr<'a>) -> Option<&ConstructorData<'a>> {
         match self.get_declar(n) {
-            Some(Declar::Constructor(c)) => Some(c),
+            Some(Declar::Constructor(c)) => {
+                self.note_part(n, crate::declverdicts::PART_RULE);
+                Some(c)
+            }
             _ => None,
         }
     }
@@ -321,8 +353,16 @@ impl<'x, 'a: 'x> Env<'x, 'a> {
     /// definitions and theorems have values). Also returns the declaration's universe parameters.
     pub fn get_declar_val(&self, n: &NamePtr<'a>) -> Option<(LevelsPtr<'a>, ExprPtr<'a>)> {
         match self.get_declar(n)? {
-            Declar::Definition { info, val, .. } | Declar::Theorem { info, val, .. } => Some((info.uparams, *val)),
+            Declar::Definition { info, val, .. } | Declar::Theorem { info, val, .. } => {
+                self.note_part(n, crate::declverdicts::PART_VALUE);
+                Some((info.uparams, *val))
+            }
             _ => None,
         }
+    }
+
+    /// The read trace: a definition's reducibility hint read by the current check (TypeChecker::get_applied_def).
+    pub fn note_hint_read(&self, n: &NamePtr<'a>) {
+        self.note_part(n, crate::declverdicts::PART_HINT);
     }
 }

@@ -6,6 +6,7 @@
 #![deny(clippy::cast_possible_truncation)]
 
 pub mod debug_printer;
+pub mod declverdicts;
 pub mod env;
 pub mod expr;
 pub mod inductive;

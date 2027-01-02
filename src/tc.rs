@@ -115,18 +115,34 @@ impl<'p> ExportFile<'p> {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         let first = {
             let _plain = pass::begin(false, Some(pass::plain_limit()), false);
-            catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d))).map_err(|e| (e, pass::steps(), pass::terms()))
+            let r = catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d)));
+            let (steps, terms) = (pass::steps(), pass::terms());
+            r.map(|()| (steps, terms)).map_err(|e| (e, steps, terms))
         };
         let (steps, terms) = match first {
-            Ok(()) => return,
+            Ok((steps, terms)) => {
+                // A set records only a verdict of the plain pass with room to spare: at most half of each limit.
+                // Near the limit, how far the pass gets depends on more than the declaration's key (new terms are
+                // counted against the whole export's term table), so the same key could take another pass later.
+                let limit = pass::plain_limit();
+                if steps > limit.steps / 2 || terms > limit.terms / 2 {
+                    self.unrecordable.lock().unwrap().push(self.declars.get_index_of(&d.info().name));
+                }
+                return
+            }
             Err((payload, _, _)) if !payload.is::<pass::LimitReached>() => resume_unwind(payload),
             Err((_, steps, terms)) => (steps, terms),
         };
         // Its position in the export's list of declarations, as `check_all_declars` takes them.
-        let at = self.declars.get_index_of(&d.info().name).unwrap_or(usize::MAX);
+        let pos = self.declars.get_index_of(&d.info().name);
+        // whatever decides it now, the fast pass or the plain pass without a limit, is never recorded in a set
+        self.unrecordable.lock().unwrap().push(pos);
+        let at = pos.unwrap_or(usize::MAX);
         pass::say(format!(
             "nanoda: declaration {at}: the plain pass reached its limit ({steps} steps, {terms} new terms); fast pass"
         ));
+        #[cfg(feature = "controls")]
+        crate::declverdicts::forget_current_if_weakened();
         let fast = {
             let _fast = pass::begin(true, Some(pass::fast_limit()), true);
             catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d))).map_err(|e| e.is::<pass::LimitReached>())
@@ -141,6 +157,8 @@ impl<'p> ExportFile<'p> {
                 if limit { "reached its limit" } else { "did not accept it" }
             )),
         }
+        #[cfg(feature = "controls")]
+        crate::declverdicts::forget_current_if_weakened();
         let _plain = pass::begin(false, None, false);
         self.check_declar_once(d)
     }
@@ -212,14 +230,46 @@ impl<'p> ExportFile<'p> {
 
     /// Check all declarations in this export file using a single thread.
     pub fn check_all_declars_serial(&self) {
-        for declar in self.declars.values() {
+        self.check_all_declars_serial_with(None)
+    }
+
+    fn check_all_declars_serial_with(&self, skip: Option<&[bool]>) {
+        for (i, declar) in self.declars.values().enumerate() {
+            if skip.is_some_and(|s| s[i]) {
+                continue
+            }
+            self.check_at(i, declar);
+        }
+    }
+
+    /// One check, with the bookkeeping of declverdicts.rs: the position for the unfold record and, in shadow mode, the time and
+    /// the report of a rejection that the stored set would have hidden.
+    fn check_at(&self, idx: usize, declar: &Declar<'p>) {
+        crate::declverdicts::set_current(idx);
+        if crate::declverdicts::shadow().is_none() {
             self.check_declar(declar);
+            crate::declverdicts::trace_flush(idx);
+            return
+        }
+        let t = std::time::Instant::now();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_declar(declar)));
+        crate::declverdicts::shadow_time(idx, t.elapsed().as_secs_f64());
+        crate::declverdicts::trace_flush(idx);
+        if let Err(payload) = r {
+            crate::declverdicts::shadow_rejected(idx);
+            std::panic::resume_unwind(payload)
         }
     }
 
     /// Check all declarations using workers with the configured stack size.
     /// Values of `num_threads` <= 1 run serially in one worker.
     pub fn check_all_declars(&self) {
+        self.check_all_declars_with(None)
+    }
+
+    /// `skip[i] = true` leaves declaration `i` unchecked: a run of this same checker accepted it under the same
+    /// key (declverdicts.rs). Shadow mode gives None here, so every declaration is checked.
+    pub fn check_all_declars_with(&self, skip: Option<&[bool]>) {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let num_threads = self.config.num_threads.max(1);
         assert!(self.config.stack_size_bytes > 0, "stack_size_bytes must be greater than zero");
@@ -233,12 +283,15 @@ impl<'p> ExportFile<'p> {
                         .stack_size(self.config.stack_size_bytes)
                         .spawn_scoped(sco, || {
                             if num_threads == 1 {
-                                self.check_all_declars_serial();
+                                self.check_all_declars_serial_with(skip);
                             } else {
                                 loop {
                                     let idx = task_num.fetch_add(1, Relaxed);
                                     if let Some((_, declar)) = self.declars.get_index(idx) {
-                                        self.check_declar(declar);
+                                        if skip.is_some_and(|s| s[idx]) {
+                                            continue
+                                        }
+                                        self.check_at(idx, declar);
                                     } else {
                                         break
                                     }
@@ -1457,6 +1510,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     fn get_applied_def(&mut self, e: ExprPtr<'t>) -> Option<(NamePtr<'t>, ReducibilityHint)> {
         if let Const { name, .. } = self.ctx.read_expr(self.ctx.unfold_apps_fun(e)) {
             if let Some(Declar::Definition { info, hint, .. }) = self.env.get_declar(&name) {
+                self.env.note_hint_read(&name);
                 return Some((info.name, *hint))
             } else if let Some(Declar::Theorem { info, .. }) = self.env.get_declar(&name) {
                 return Some((info.name, ReducibilityHint::Opaque))
@@ -1478,6 +1532,15 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let (fun, args) = self.ctx.unfold_apps(e);
         let (name, levels) = self.ctx.try_const_info(fun)?;
         let (def_uparams, def_value) = self.env.get_declar_val(&name)?;
+        // The declaration verdicts' record: a check that reads the proof of a theorem depends on that proof, so the key of the
+        // declaration being checked must hold the theorem's full key (declverdicts.rs).
+        if crate::declverdicts::recording().is_some() {
+            if let Some(Declar::Theorem { .. }) = self.env.get_declar(&name) {
+                if let Some(i) = self.ctx.export_file.declars.get_index_of(&name) {
+                    crate::declverdicts::note_theorem_unfold(i);
+                }
+            }
+        }
         if self.ctx.read_levels(levels).len() == self.ctx.read_levels(def_uparams).len() {
             let def_val = self.ctx.subst_expr_levels(def_value, def_uparams, levels);
             Some(self.ctx.foldl_apps(def_val, args.into_iter()))

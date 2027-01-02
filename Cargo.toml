@@ -8,6 +8,10 @@ repository = "https://github.com/ammkrn/nanoda_lib"
 description = "A type checker for the Lean 4 programming language and theorem prover"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+# Controls of the declaration verdicts (DECLVERDICTS_WEAKEN): only for tests, never in a graded build.
+controls = []
+
 [profile.release]
 opt-level=3
 overflow-checks=true

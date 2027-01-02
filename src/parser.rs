@@ -451,6 +451,7 @@ pub fn parse_export_file<'p, R: BufRead>(
         config: parser.config,
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
+        unrecordable: Default::default(),
     };
     Ok((export_file, parser.skipped))
 }
@@ -750,8 +751,12 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
-            ExprLambda {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
+            // declverdicts: a binder's name and binder style are checked for a valid index and then dropped
+            // (anonymous, default), so nothing of the check can depend on them and the declaration keys leave them
+            // out (declverdicts.rs). The export writes alpha-equivalent terms once, so no two of its terms become one.
+            ExprLambda {binder_name, binder_type, binder_info: _, body} => {
+                let _ = self.get_name_ptr(binder_name);
+                let (binder_name, binder_info) = (self.get_name_ptr(0), BinderStyle::Default);
                 let binder_type = self.get_expr_ptr(binder_type);
                 let body = self.get_expr_ptr(body);
                 let insert_result = {
@@ -770,8 +775,9 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 };
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
-            ExprPi {binder_name, binder_type, binder_info, body} => {
-                let binder_name = self.get_name_ptr(binder_name);
+            ExprPi {binder_name, binder_type, binder_info: _, body} => {
+                let _ = self.get_name_ptr(binder_name);
+                let (binder_name, binder_info) = (self.get_name_ptr(0), BinderStyle::Default);
                 let binder_type = self.get_expr_ptr(binder_type);
                 let body = self.get_expr_ptr(body);
                 let insert_result = {
@@ -791,7 +797,8 @@ impl<'a, R: BufRead> Parser<'a, R> {
                 assigned_idx.unwrap().assert_ie(insert_result);
             }
             ExprLet {name, ty, value, body, nondep} => {
-                let binder_name = self.get_name_ptr(name);
+                let _ = self.get_name_ptr(name);
+                let binder_name = self.get_name_ptr(0);
                 let binder_type = self.get_expr_ptr(ty);
                 let val = self.get_expr_ptr(value);
                 let body = self.get_expr_ptr(body);

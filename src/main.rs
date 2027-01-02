@@ -21,11 +21,29 @@ fn main() -> Result<(), MainError> {
 // Returns an optional success message.
 fn use_config(config_path: &Path) -> Result<Option<String>, Box<dyn Error>> {
     let cfg = Config::try_from(config_path)?;
+    // Declaration verdicts: the checker's identity first, before any thread and before the export is read, so that trusted code's
+    // `print_identity` run (outside the sandbox) and the check see the same mapped files (declverdicts::identity).
+    if cfg.print_identity {
+        return Ok(Some(nanoda_lib::declverdicts::identity(&cfg)));
+    }
+    let ident = cfg.decl_verdicts.as_ref().map(|_| nanoda_lib::declverdicts::identity(&cfg));
     // Make sure the target pretty printer destination is accessible before doing any real work.
     let mut pp_destination = cfg.get_pp_destination()?;
     let (export_file, skipped_axioms) = cfg.to_export_file()?;
-    // Check the environment
-    export_file.check_all_declars();
+    // Check the environment; with `decl_verdicts` set, under the bookkeeping of declverdicts.rs
+    nanoda_lib::declverdicts::memstat("parsed");
+    match export_file.config.decl_verdicts.clone() {
+        None => {
+            export_file.check_all_declars();
+            nanoda_lib::declverdicts::memstat("checks.end");
+        }
+        Some(mode) => {
+            let set = export_file.config.accepted_set.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let out = export_file.config.accepted_out.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let ident = ident.unwrap_or_default();
+            println!("{}", nanoda_lib::declverdicts::run(&export_file, &mode, set.as_deref(), out.as_deref(), &ident));
+        }
+    }
     // Pretty print as necessary
     let pp_errs = export_file.pp_selected_declars(pp_destination.as_mut());
     if export_file.config.print_success_message {
