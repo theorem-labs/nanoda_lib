@@ -239,7 +239,8 @@ impl<'p> ExportFile<'p> {
     }
 
     /// One check, with the bookkeeping of declverdicts.rs: the position for the read trace and, in a run with
-    /// `decl_verdicts`, the time and the count of a rejection, with the name where the set holds the key.
+    /// `decl_verdicts`, the time and the count of a rejection, with the name where the set holds the key. A stop on a
+    /// limit of the runtime (`declverdicts::is_limit`) is counted apart, never as a disagreement.
     fn check_at(&self, idx: usize, declar: &Declar<'p>) {
         crate::declverdicts::set_current(idx);
         let Some(watch) = self.watch.read().unwrap_or_else(|e| e.into_inner()).clone() else {
@@ -248,11 +249,15 @@ impl<'p> ExportFile<'p> {
             return
         };
         let t = std::time::Instant::now();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_declar(declar)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            crate::declverdicts::planted(&watch, idx);
+            self.check_declar(declar)
+        }));
         watch.time(idx, t.elapsed().as_secs_f64());
         crate::declverdicts::trace_flush(idx);
         if let Err(payload) = r {
-            watch.rejected(idx);
+            watch.rejected(idx, crate::declverdicts::is_limit(&*payload));
             std::panic::resume_unwind(payload)
         }
     }

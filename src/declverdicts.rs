@@ -15,6 +15,11 @@
 //! An inductive type, its constructors and its recursors are separate declarations in nanoda, and nanoda checks
 //! each of them; they are separate records here. The whole-export work (the parse, the axiom audit, the recursor
 //! and constructor tests in `check_declar_once`) always runs.
+//!
+//! There are no keys, so that every declaration is checked, for the members of an inductive block whose closures would
+//! digest more than `BLOCK_CAP` dependencies, or would take the sum of the blocks with keys past `BLOCKS_CAP`; and for
+//! the whole export where a constant that the kernel reads by name (PRIMS) has no key or is a forward reference,
+//! since every key holds the fingerprint of those constants.
 use crate::env::{Declar, ReducibilityHint};
 use crate::expr::{Expr, FVarId};
 use crate::level::Level;
@@ -197,6 +202,26 @@ pub const PRIMS: &[&str] = &[
     "instDecidableEqBitVec", "Fin", "BitVec", "Eq", "Quot", "Quot.mk", "Quot.lift", "Quot.ind", "Quot.sound",
 ];
 
+/// The dependencies that the closures of one inductive block digest (its members times its dependencies outside the
+/// block), and of all blocks of an export together, at most: past them, no keys (see the blocks in `keys_of`).
+pub const BLOCK_CAP: u64 = 1 << 24;
+pub const BLOCKS_CAP: u64 = 1 << 28;
+
+/// Test builds only: caps that replace `BLOCK_CAP` and `BLOCKS_CAP`, so that a test reaches them with a small export.
+#[cfg(test)]
+pub static TEST_CAPS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// `BLOCK_CAP` and `BLOCKS_CAP`; the controls build reads DECLVERDICTS_BLOCK_CAP and DECLVERDICTS_BLOCKS_CAP in their
+/// place, where they are set.
+fn caps() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(c) = *TEST_CAPS.lock().unwrap_or_else(|e| e.into_inner()) {
+        return c;
+    }
+    let cap = |var: &str, cap: u64| controls_var(var).and_then(|v| v.parse().ok()).unwrap_or(cap);
+    (cap("DECLVERDICTS_BLOCK_CAP", BLOCK_CAP), cap("DECLVERDICTS_BLOCKS_CAP", BLOCKS_CAP))
+}
+
 // ------------------------------------------------------------------ the keys of one export
 
 pub struct Keys {
@@ -208,6 +233,8 @@ pub struct Keys {
     pub prims_absent: Vec<&'static str>,
     /// inductive blocks of more than one declaration, each one unit
     pub blocks: usize,
+    /// the blocks among them without keys: past `BLOCK_CAP`, or that would take the blocks' sum past `BLOCKS_CAP`
+    pub capped: usize,
     /// declarations with a dependency at or after their unit's position, and their dependents: checked again
     pub poisoned: usize,
     /// declarations that name a constant without a declaration, and their dependents: no key, checked again
@@ -504,8 +531,9 @@ pub fn memstat(tag: &str) {
     }
 }
 
-/// The keys of every declaration of `e`.
-pub fn keys_of(e: &ExportFile<'_>) -> Keys {
+/// The keys of every declaration of `e`, or why there are none: a constant that the kernel reads by name has no key
+/// or is a forward reference (every key holds the fingerprint of those constants).
+pub fn keys_of(e: &ExportFile<'_>) -> Result<Keys, String> {
     let t0 = std::time::Instant::now();
     memstat("keys.start");
     let mut b = Build { e, nd: Vec::new(), ld: Vec::new(), ed: Vec::new() };
@@ -663,42 +691,94 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     for i in 0..n {
         members.entry(root[i]).or_default().push(i);
     }
-    let mut blocks = 0usize;
+    // the blocks in the order of their first positions, so that the sum below, and with it every key, does not
+    // depend on the order of a hash map
+    let mut roots: Vec<usize> = members.keys().copied().collect();
+    roots.sort_unstable();
+    let (mut blocks, mut capped) = (0usize, 0usize);
     // DECLVERDICTS_WEAKEN=block: each member keeps only its own content (a control only)
     let drop_blocks = weakened().as_deref() == Some("block");
-    for (r, ms) in members.iter() {
+    let (block_cap, blocks_cap) = caps();
+    // the dependencies that the closures of the blocks with keys digest, so far
+    let mut spent = 0u64;
+    // One list of dependencies outside the block for each block with keys: its members read it (`block_of`) in place
+    // of lists of their own. `seen[p] == r`: p is already in the list of block r.
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    let mut block_of: Vec<u32> = vec![u32::MAX; n];
+    let mut seen: Vec<usize> = vec![usize::MAX; n];
+    // the largest members, outside dependencies and product of a block, and the sum of the products (DECLVERDICTS_STATS)
+    let mut st = [0u64; 4];
+    let digest_of = |tag: &[u8], parts: &Vec<Dig>| -> Dig {
+        let mut v = parts.clone();
+        v.sort_unstable();
+        let mut h = Hasher::new(tag);
+        h.num(v.len() as u64);
+        for d in &v {
+            h.dig(d);
+        }
+        h.out()
+    };
+    for r in roots {
+        let ms = &members[&r];
         if ms.len() < 2 || drop_blocks {
             continue;
         }
         blocks += 1;
+        let k = ms.len() as u64;
         // the block's digest holds every member's content: one member without a key leaves the block without keys
-        if ms.iter().any(|&m| no_key[m]) {
+        let mut bad = ms.iter().any(|&m| no_key[m]);
+        // The members' dependencies outside the block, each once. Every member's closure digests all of them, so the
+        // block has no keys where members x dependencies pass BLOCK_CAP, or would take the blocks' sum past
+        // BLOCKS_CAP (the collection stops at the first).
+        let mut v: Vec<usize> = Vec::new();
+        let mut over = false;
+        for &m in ms {
+            if bad || over {
+                break;
+            }
+            for &p in &deps[m] {
+                if root[p] != r && seen[p] != r {
+                    seen[p] = r;
+                    v.push(p);
+                }
+            }
+            over = k * v.len() as u64 > block_cap;
+        }
+        let work = k * v.len() as u64;
+        st = [st[0].max(k), st[1].max(v.len() as u64), st[2].max(work), st[3] + work];
+        if !bad && (over || work > blocks_cap - spent) {
+            bad = true;
+            capped += 1;
+        }
+        // a member reads the block's list, or none: nothing reads the dependencies of a declaration without a key
+        for &m in ms {
+            deps[m] = Vec::new();
+        }
+        if bad {
             for &m in ms {
                 no_key[m] = true;
             }
+            continue;
         }
-        let digest_of = |tag: &[u8], parts: &Vec<Dig>| -> Dig {
-            let mut v = parts.clone();
-            v.sort_unstable();
-            let mut h = Hasher::new(tag);
-            h.num(v.len() as u64);
-            for d in &v {
-                h.dig(d);
-            }
-            h.out()
-        };
+        spent += work;
+        v.sort_unstable();
         let block = digest_of(b"block", &ms.iter().map(|&m| content[m]).collect());
-        let mut bdeps: Vec<usize> =
-            ms.iter().flat_map(|&m| deps[m].iter().copied()).filter(|&j| root[j] != *r).collect();
-        bdeps.sort_unstable();
-        bdeps.dedup();
         for &m in ms {
             let mut h = Hasher::new(b"member");
             h.dig(&block).dig(&content[m]);
             content[m] = h.out();
-            deps[m] = bdeps.clone();
+            block_of[m] = lists.len() as u32;
         }
+        lists.push(v);
     }
+    drop(seen);
+    if controls_var("DECLVERDICTS_STATS").is_some() {
+        eprintln!("declverdicts: blocks {}, over the caps {}, largest members {}, largest outside {}, largest product {}, \
+                   products {}", blocks, capped, st[0], st[1], st[2], st[3]);
+    }
+    let dep_list = |i: usize| -> &[usize] {
+        if block_of[i] == u32::MAX { &deps[i] } else { &lists[block_of[i] as usize] }
+    };
     // Closures, in the export's order. nanoda checks a declaration against the declarations before it only
     // (env.rs get_old_declar, `cutoff`), so a dependency at or after the position of the declaration's unit
     // changes what the check sees although no content changes. Such a declaration, and everything that depends on
@@ -725,8 +805,9 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     };
     for i in 0..n {
         let first = root[i];
+        let d = dep_list(i);
         // no key where a dependency has none (it came earlier, or is a forward reference, poisoned below)
-        if !no_key[i] && deps[i].iter().any(|&j| no_key[j]) {
+        if !no_key[i] && d.iter().any(|&j| no_key[j]) {
             no_key[i] = true;
         }
         if no_key[i] {
@@ -734,7 +815,7 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             continue;
         }
         if drop_blocks {
-            let mut ds: Vec<Dig> = deps[i].iter().map(|&j| if j < i { full[j] } else { by_name_only(j) }).collect();
+            let mut ds: Vec<Dig> = d.iter().map(|&j| if j < i { full[j] } else { by_name_only(j) }).collect();
             ds.sort_unstable();
             let mut h = Hasher::new(b"full");
             h.dig(&content[i]).num(ds.len() as u64);
@@ -744,12 +825,12 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             full[i] = h.out();
             continue;
         }
-        if deps[i].iter().any(|&j| j >= first || poisoned[j]) {
+        if d.iter().any(|&j| j >= first || poisoned[j]) {
             poisoned[i] = true;
             full[i] = poison(b"poison-full", i);
             continue;
         }
-        let mut ds: Vec<Dig> = deps[i].iter().map(|&j| full[j]).collect();
+        let mut ds: Vec<Dig> = d.iter().map(|&j| full[j]).collect();
         ds.sort_unstable();
         let mut h = Hasher::new(b"full");
         h.dig(&content[i]).num(ds.len() as u64);
@@ -790,6 +871,10 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     for prim in PRIMS {
         fh.bytes(prim.as_bytes());
         match prim_index(prim) {
+            // every key holds this fingerprint: a constant here with a key from this run's nonce would put the nonce
+            // in every key, so the export has no keys at all
+            Some(i) if no_key[i] => return Err(format!("the kernel constant {} has no key", prim)),
+            Some(i) if poisoned[i] => return Err(format!("the kernel constant {} is a forward reference", prim)),
             Some(i) => {
                 fh.num(1);
                 fh.dig(&full[i]);
@@ -814,12 +899,10 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     }
     memstat("keys.end");
     let graph = if trace_on() {
-        let to32 = |v: &Vec<Vec<usize>>| -> Vec<Vec<u32>> {
-            v.iter().map(|x| x.iter().map(|&j| j as u32).collect()).collect()
-        };
         Some(Graph {
             content_parts,
-            deps: to32(&deps),
+            // a member of a block with keys reads the block's list
+            deps: (0..n).map(|i| dep_list(i).iter().map(|&j| j as u32).collect()).collect(),
             // under the block fault each member is a unit of its own, as its key then is
             unit: (0..n).map(|i| if drop_blocks { i as u32 } else { root[i] as u32 }).collect(),
             prims: prims_found,
@@ -829,8 +912,8 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     } else {
         None
     };
-    Keys { key_a, names, by_name, env_fp, prims_absent, blocks, poisoned: n_poisoned, no_key: n_no_key,
-           from_nonce: poisoned, seconds: t0.elapsed().as_secs_f64(), graph }
+    Ok(Keys { key_a, names, by_name, env_fp, prims_absent, blocks, capped, poisoned: n_poisoned, no_key: n_no_key,
+              from_nonce: poisoned, seconds: t0.elapsed().as_secs_f64(), graph })
 }
 
 fn decl_tag(d: &Declar<'_>) -> &'static [u8] {
@@ -1327,6 +1410,8 @@ pub struct Shadow {
     pub seconds_all: Mutex<f64>,
     /// declarations whose fresh check rejected them: all, and the watched ones (the disagreements)
     pub rejected: [std::sync::atomic::AtomicU64; 2],
+    /// the rejections that were a stop on a limit of the runtime (`is_limit`): never a disagreement
+    pub limited: std::sync::atomic::AtomicU64,
 }
 
 /// Sets the watch of `e`'s checks (`ExportFile::watch`): `run` sets it before the checks and clears it after them.
@@ -1344,11 +1429,14 @@ impl Shadow {
     }
 
     /// A fresh check rejected declaration `i`. If the set holds its key, the key missed something the check read: a
-    /// disagreement, named here (in Rust's escaped form) and counted in report.json.
-    pub fn rejected(&self, i: usize) {
+    /// disagreement, named here (in Rust's escaped form) and counted in report.json. A stop on a limit of the runtime
+    /// (`limit`, see `is_limit`) says nothing about the declaration: it is counted apart and is no disagreement.
+    pub fn rejected(&self, i: usize, limit: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         self.rejected[0].fetch_add(1, Relaxed);
-        if self.watch[i] {
+        if limit {
+            self.limited.fetch_add(1, Relaxed);
+        } else if self.watch[i] {
             self.rejected[1].fetch_add(1, Relaxed);
             println!("declverdicts: DISAGREE {:?}: the set holds its key, the fresh check rejects it", self.names[i]);
         }
@@ -1414,6 +1502,51 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic without text".into())
 }
 
+/// Whether the panic that ended a check is a stop on a limit of nanoda's runtime, not a refusal: its whole message
+/// is that of a full table of expressions (util.rs, "index N exceeds 31-bit capacity") or of an arithmetic overflow
+/// (core's "attempt to add with overflow" and the like; Cargo.toml turns overflow checks on). Such a stop ends the run
+/// as before, but it says nothing about the declaration.
+pub fn is_limit(p: &(dyn std::any::Any + Send)) -> bool {
+    if p.is::<crate::util::pass::LimitReached>() {
+        return true;
+    }
+    let t = match (p.downcast_ref::<&str>(), p.downcast_ref::<String>()) {
+        (Some(s), _) => *s,
+        (None, Some(s)) => s.as_str(),
+        (None, None) => return false,
+    };
+    let capacity = t.strip_prefix("index ").is_some_and(|r| {
+        let d = r.bytes().take_while(u8::is_ascii_digit).count();
+        d > 0 && matches!(&r[d..], " exceeds 31-bit capacity" | " exceeds arena capacity")
+    });
+    let overflow = t.strip_prefix("attempt to ").and_then(|r| r.strip_suffix(" with overflow")).is_some_and(|op| {
+        matches!(op, "add" | "subtract" | "multiply" | "divide" | "calculate the remainder" | "negate" | "shift left"
+                     | "shift right")
+    });
+    capacity || overflow
+}
+
+/// Test builds only: the check of the declaration of this name, in a run with `decl_verdicts`, panics with this
+/// message (`ExportFile::check_at`), so that a test can stop a check as a limit of the runtime would.
+#[cfg(test)]
+pub static PLANT: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub fn planted(s: &Shadow, i: usize) {
+    let plant = PLANT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((name, message)) = plant {
+        if s.names.get(i) == Some(&name) {
+            panic!("{}", message);
+        }
+    }
+}
+
+/// Each line of ours is one line: an error's text or a path can hold a line break. This replaces each line break
+/// by a space.
+fn one_line(s: String) -> String {
+    if s.contains('\n') { s.replace('\n', " ") } else { s }
+}
+
 /// Controls build only: DECLVERDICTS_FAULT=keys, set or plan makes that part of the reuse panic, so that a test can
 /// show that the verdict does not change.
 fn fault(part: &str) {
@@ -1429,7 +1562,7 @@ fn write_report(out_path: Option<&str>, report: &serde_json::Value) {
     let dir = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let (tmp, path) = (dir.join("report.json.tmp"), dir.join("report.json"));
     if let Err(e) = std::fs::write(&tmp, format!("{}\n", report)).and_then(|_| std::fs::rename(&tmp, &path)) {
-        eprintln!("declverdicts: report not written ({}: {})", path.display(), e);
+        eprintln!("{}", one_line(format!("declverdicts: report not written ({}: {})", path.display(), e)));
     }
 }
 
@@ -1451,14 +1584,15 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
     let skippable_at: Vec<bool> = e.declars.values().map(|d| skippable(d)).collect();
     let (keys, keys_why) = match catch_unwind(AssertUnwindSafe(|| {
         fault("keys");
-        let mut k = keys_of(e);
+        let mut k = keys_of(e)?;
         if let Some(g) = k.graph.take() {
             start_trace(g, k.names.clone());
         }
-        k
+        Ok::<Keys, String>(k)
     })) {
-        Ok(k) if k.key_a.len() == n => (Some(k), String::new()),
-        Ok(k) => (None, format!("{} keys for {} declarations", k.key_a.len(), n)),
+        Ok(Ok(k)) if k.key_a.len() == n => (Some(k), String::new()),
+        Ok(Ok(k)) => (None, format!("{} keys for {} declarations", k.key_a.len(), n)),
+        Ok(Err(why)) => (None, why),
         Err(p) => (None, panic_text(&*p)),
     };
     memstat("keys.dropped");
@@ -1523,6 +1657,7 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
         seconds_watched: Mutex::new(0.0),
         seconds_all: Mutex::new(0.0),
         rejected: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+        limited: std::sync::atomic::AtomicU64::new(0),
     });
     set_shadow(e, Some(shadow.clone()));
     let report = |counts: serde_json::Value| -> serde_json::Value {
@@ -1552,10 +1687,12 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
         if let Some(r) = trace_report() {
             println!("{}", r);
         }
-        let (rej, dis) = (shadow.rejected[0].load(Relaxed), shadow.rejected[1].load(Relaxed));
-        println!("declverdicts: mode {}{}, identity {}, set {}, REJECTED: the fresh checks rejected {} declaration(s); \
-                  disagreements {} (rejected although the set holds their key), would skip {}, sampled {}",
-                 mode, weak, ident, set_text, rej, dis, would_skip, n_sampled);
+        let (rej, lim, dis) =
+            (shadow.rejected[0].load(Relaxed), shadow.limited.load(Relaxed), shadow.rejected[1].load(Relaxed));
+        println!("{}", one_line(format!(
+            "declverdicts: mode {}{}, identity {}, set {}, REJECTED: the fresh checks rejected {} declaration(s), {} of \
+             them on a limit of the runtime; disagreements {} (rejected although the set holds their key), would skip \
+             {}, sampled {}", mode, weak, ident, set_text, rej, lim, dis, would_skip, n_sampled)));
         write_report(out_path, &report(serde_json::json!({
             "checked_now": if mode == "skip" { n - m } else { n }, "accepted_earlier": if mode == "skip" { m } else { 0 },
             "not_recorded": 0, "written": false, "written_keys": 0, "verdict": "rejected" })));
@@ -1599,13 +1736,13 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
     let (sk, sa) = (*shadow.seconds_watched.lock().unwrap_or_else(|e| e.into_inner()),
                     *shadow.seconds_all.lock().unwrap_or_else(|e| e.into_inner()));
     let key_text = match &keys {
-        Some(k) => format!("blocks {}, forward references {}, no key {}, env {}, keys {:.1} s", k.blocks, k.poisoned,
-                           k.no_key, &hex(&k.env_fp)[..16], k.seconds),
+        Some(k) => format!("blocks {} ({} past the caps), forward references {}, no key {}, env {}, keys {:.1} s",
+                           k.blocks, k.capped, k.poisoned, k.no_key, &hex(&k.env_fp)[..16], k.seconds),
         None => format!("no keys ({}): every declaration checked", keys_why),
     };
     let plan_text = plan_why.map(|w| format!(", plan failed ({}): every declaration checked", w)).unwrap_or_default();
     let dis = shadow.rejected[1].load(Relaxed);
-    if mode == "shadow" {
+    one_line(if mode == "shadow" {
         format!(
             "declverdicts: mode shadow{}, identity {}, set {}, checked now {}, accepted earlier 0, sampled 0, declarations {}, \
              skippable {}, would skip {} (check time {:.1} of {:.1} s), disagreements {}, {}{}, checks {:.1} s, \
@@ -1617,5 +1754,5 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
             "declverdicts: mode skip{}, identity {}, set {}, checked now {}, accepted earlier {}, sampled {}, \
              disagreements {}, {}{}, checks {:.1} s, not recorded {}, accepted set {}",
             weak, ident, set_text, n - m, m, n_sampled, dis, key_text, plan_text, check_s, not_recorded, written)
-    }
+    })
 }
