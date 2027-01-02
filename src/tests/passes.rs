@@ -10,9 +10,13 @@ use crate::util::pass::{self, Limit, FAST_LIMIT, PLAIN_LIMIT};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
-/// `Closure/honest.export` with `Crafted/<name>.tail` added, and a config for it, in a directory of its own.
+/// `Closure/honest.export` with `Crafted/<name>.tail` added, and a config for it, in a new directory for each call:
+/// tests run in parallel, and several of them read the same crafted file, which one of them could otherwise be
+/// writing again at that moment.
 fn crafted(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nanoda-crafted-{}-{}", std::process::id(), name));
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nanoda-crafted-{}-{}-{}", std::process::id(), n, name));
     std::fs::create_dir_all(&dir).unwrap();
     let mut export = std::fs::read_to_string("test_resources/Closure/honest.export").unwrap();
     if !export.ends_with('\n') {
@@ -227,7 +231,7 @@ fn the_driver_prints_no_text_of_the_export() {
             (export.with_ctx(|ctx| format!("{:?}", ctx.debug_print(d.info().name))), export.declars.len() - 1)
         })
         .unwrap();
-        let mut run = |plain: Limit, fast: Limit| {
+        let run = |plain: Limit, fast: Limit| {
             pass::said();
             let r = pass::with_limits(plain, fast, || {
                 catch_unwind(AssertUnwindSafe(|| {

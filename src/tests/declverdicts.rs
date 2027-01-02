@@ -1,17 +1,24 @@
-//! Declaration verdicts (declverdicts.rs): a pass that ends at its limit is thrown away, but what it unfolded stays in
-//! the record of the declaration. Whether the first pass reaches its limit depends on everything it unfolded, so the
-//! record must be the union over all passes, the abandoned ones included.
+//! Declaration verdicts (declverdicts.rs): what a set records, its format, and the identity.
 //!
-//! `test_resources/DeclVerdicts/ctl.ndjson` is a small export made for this test: the
-//! check of `k : g = 5` unfolds the proof of the theorem `h`, through `g := And.rec (fun _ _ => 5) h`.
+//! `test_resources/DeclVerdicts/ctl.ndjson` is a small export made for these tests: the check of `k : g = 5`
+//! unfolds the proof of the theorem `h`, through `g := And.rec (fun _ _ => 5) h`, so it takes some steps.
 use crate::tests::def_eq::with_checker_stack;
 use crate::tests::util::test_export_file;
 use crate::util::pass::{self, Limit, FAST_LIMIT};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 
-fn config() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("nanoda-declverdicts-{}", std::process::id()));
+/// A new directory for one call: tests run in parallel, and a file that two of them write at once can be read half
+/// written.
+fn own_dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nanoda-declverdicts-{}-{}", std::process::id(), n));
     std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn config() -> PathBuf {
+    let dir = own_dir();
     let export = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_resources/DeclVerdicts/ctl.ndjson");
     let config = serde_json::json!({
         "export_file_path": export,
@@ -27,68 +34,6 @@ fn config() -> std::path::PathBuf {
 
 const fn steps(n: u64) -> Limit { Limit { steps: n, terms: u64::MAX } }
 
-#[test]
-fn an_abandoned_pass_keeps_its_unfolds() {
-    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg = config();
-    with_checker_stack(move || {
-        crate::declverdicts::start_recording();
-        let rec = crate::declverdicts::recording().unwrap();
-        test_export_file(Some(&cfg), |export| {
-            let keys = crate::declverdicts::keys_of(export);
-            let (k, h) = (keys.by_name["k"], keys.by_name["h"]);
-            let n = export.declars.len();
-            let (_, dk) = export.declars.get_index(k).unwrap();
-            // The smallest step limit at which the plain pass has unfolded `h` and then stops at the limit.
-            let mut found = None;
-            for s in 1..100_000u64 {
-                rec.clear();
-                crate::declverdicts::set_current(k);
-                let r = {
-                    let _plain = pass::begin(false, Some(steps(s)), true);
-                    catch_unwind(AssertUnwindSafe(|| export.check_declar_once(dk)))
-                };
-                match r {
-                    Ok(()) => break,
-                    Err(e) => {
-                        assert!(e.is::<pass::LimitReached>(), "the plain pass must stop at its limit, not refuse");
-                        // what the abandoned pass unfolded, read after its unwinding
-                        if rec.by_declar(n)[k].contains(&h) {
-                            found = Some(s);
-                            break;
-                        }
-                    }
-                }
-            }
-            let s = found.expect("no step limit stops the plain pass after it unfolded h");
-            let in_plain = rec.count(k, h);
-            // The fast pass alone, as the driver runs it after an abandoned plain pass: how often it notes h.
-            rec.clear();
-            crate::declverdicts::set_current(k);
-            {
-                let _fast = pass::begin(true, Some(FAST_LIMIT), true);
-                export.check_declar_once(dk);
-            }
-            let in_fast = rec.count(k, h);
-            // The whole check under that limit: the plain pass is abandoned and the fast pass decides. The record
-            // must hold the abandoned pass's notes beside the deciding pass's: their sum, not the deciding pass's
-            // alone (which is what a record of the last pass would keep; the fast pass here notes h too, so a test
-            // of "h is in the record" could not tell the two apart).
-            rec.clear();
-            pass::reset_begun();
-            crate::declverdicts::set_current(k);
-            pass::with_limits(steps(s), FAST_LIMIT, || export.check_declar(dk));
-            let begun = pass::begun();
-            assert_eq!(begun, [1, 1, 0], "one abandoned plain pass, then the fast pass decides");
-            assert!(in_plain >= 1);
-            assert_eq!(rec.count(k, h), in_plain + in_fast,
-                       "the record must keep the abandoned pass's unfolds: plain {in_plain}, fast {in_fast}, limit {s}");
-            assert!(rec.by_declar(n)[k].contains(&h));
-        })
-        .unwrap()
-    })
-}
-
 /// The weakening tests below set DECLVERDICTS_WEAKEN for a moment, and a controls build reads it while it computes
 /// keys: the tests that compute keys hold this lock, so that they never see it set.
 static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -96,13 +41,12 @@ static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A set records a declaration only when the plain pass with a limit decided it within half of each limit
 /// (`ExportFile::check_declar`). This checks `k` of a freshly read `ctl.ndjson` once under `limits`, as the driver
 /// does, then makes the driver's run (`declverdicts::run`, at the real limits) and reads the set it writes. The run
-/// is in skip mode without a set, so every declaration is checked: shadow mode would leave its timing state, which
-/// is process-wide, to the other tests. Returns the passes begun in the first check, whether the set holds `k`, and
-/// the run's report.
-fn k_recorded_after(limits: Option<(Limit, Limit)>, tag: &str) -> ([u64; 3], bool, String) {
+/// is in skip mode without a set, so every declaration is checked. Returns the passes begun in the first check,
+/// whether the set holds `k`, the run's line and the set's path.
+fn k_recorded_after(limits: Option<(Limit, Limit)>) -> ([u64; 3], bool, String, PathBuf) {
     let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = config();
-    let tag = tag.to_string();
+    let path = cfg.with_file_name("run.set");
     with_checker_stack(move || {
         test_export_file(Some(&cfg), |export| {
             let keys = crate::declverdicts::keys_of(export);
@@ -113,13 +57,10 @@ fn k_recorded_after(limits: Option<(Limit, Limit)>, tag: &str) -> ([u64; 3], boo
                 pass::with_limits(plain, fast, || export.check_declar(dk));
             }
             let begun = pass::begun();
-            let out = std::env::temp_dir()
-                .join(format!("nanoda-declverdicts-{}", std::process::id()))
-                .join(format!("{tag}.set"));
-            let out = out.to_str().unwrap();
+            let out = path.to_str().unwrap();
             let report = crate::declverdicts::run(export, "skip", None, Some(out), "test-identity");
             let set = crate::declverdicts::AcceptedSet::read(out, "test-identity").expect("the run must write a set");
-            (begun, set.a.contains(&keys.key_a[k]), report)
+            (begun, set.a.contains(&keys.key_a[k]), report, path.clone())
         })
         .unwrap()
     })
@@ -144,17 +85,22 @@ fn k_plain_cost() -> (u64, u64) {
 #[test]
 fn a_verdict_of_a_later_pass_is_not_recorded() {
     // the control: at the real limits the plain pass decides k, and the set holds it
-    let (begun, held, report) = k_recorded_after(None, "real");
+    let (begun, held, report, _) = k_recorded_after(None);
     assert_eq!(begun, [0, 0, 0]);
     assert!(held, "at the real limits k must be recorded: {report}");
     // a plain limit of one step: the plain pass stops, and a later pass decides k
-    let (begun, held, later) = k_recorded_after(Some((steps(1), FAST_LIMIT)), "later");
+    let (begun, held, later, path) = k_recorded_after(Some((steps(1), FAST_LIMIT)));
     assert_eq!(begun[0], 1);
     assert!(begun[1] + begun[2] >= 1, "a later pass must have decided k: {begun:?}");
     assert!(!held, "a verdict of the fast pass or of the plain pass without a limit must not be recorded: {later}");
     // the report counts the declarations left out
     assert!(report.contains("not recorded 0,"), "{report}");
     assert!(later.contains("not recorded 1,"), "{later}");
+    // and so does report.json beside the set, the file that trusted code reads
+    let text = std::fs::read_to_string(path.with_file_name("report.json")).expect("the run must write report.json");
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((doc["not_recorded"].as_u64(), doc["verdict"].as_str(), doc["written"].as_bool()),
+               (Some(1), Some("accepted"), Some(true)), "{text}");
 }
 
 #[test]
@@ -168,7 +114,7 @@ fn a_plain_verdict_above_half_of_a_limit_is_not_recorded() {
         (no_terms_limit(t + 1), false, "new terms just below the limit"),
         (no_terms_limit(2 * t), true, "new terms at half of the limit"),
     ] {
-        let (begun, held, report) = k_recorded_after(Some((limit, FAST_LIMIT)), &what.replace(' ', "-"));
+        let (begun, held, report, _) = k_recorded_after(Some((limit, FAST_LIMIT)));
         assert_eq!(begun, [1, 0, 0], "{what}: the plain pass with the limit must decide k");
         assert_eq!(held, held_expected, "{what}: {s} steps, {t} terms: {report}");
     }
@@ -178,9 +124,8 @@ fn a_plain_verdict_above_half_of_a_limit_is_not_recorded() {
 /// refused.
 #[test]
 fn a_set_holds_key_a_only() {
-    let (_, held, report) = k_recorded_after(None, "format");
+    let (_, held, report, path) = k_recorded_after(None);
     assert!(held, "{report}");
-    let path = std::env::temp_dir().join(format!("nanoda-declverdicts-{}", std::process::id())).join("format.set");
     let p = path.to_str().unwrap().to_string();
     let text = std::fs::read_to_string(&path).unwrap();
     let (head, body) = text.split_once('\n').unwrap();
@@ -220,7 +165,7 @@ fn the_stack_size_is_in_the_identity() {
 #[test]
 fn no_weakening_without_the_controls_feature() {
     let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DECLVERDICTS_WEAKEN", "def_value");
+    std::env::set_var("DECLVERDICTS_WEAKEN", "block");
     let w = crate::declverdicts::weakened();
     std::env::remove_var("DECLVERDICTS_WEAKEN");
     assert_eq!(w, None);
@@ -231,8 +176,8 @@ fn no_weakening_without_the_controls_feature() {
 #[test]
 fn weakening_with_the_controls_feature() {
     let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DECLVERDICTS_WEAKEN", "def_value");
+    std::env::set_var("DECLVERDICTS_WEAKEN", "block");
     let w = crate::declverdicts::weakened();
     std::env::remove_var("DECLVERDICTS_WEAKEN");
-    assert_eq!(w.as_deref(), Some("def_value"));
+    assert_eq!(w.as_deref(), Some("block"));
 }

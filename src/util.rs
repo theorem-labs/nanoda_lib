@@ -231,6 +231,9 @@ pub struct ExportFile<'p> {
     /// decided by the fast pass or the plain pass without a limit, or by the plain pass above half of one of its
     /// limits (`check_declar`). `None`, a declaration not in `declars`, stands for every declaration.
     pub unrecordable: std::sync::Mutex<Vec<Option<usize>>>,
+    /// The watch of a run with `decl_verdicts` (declverdicts.rs `run`), set for its checks alone: `check_at` times
+    /// each check and counts each rejection there.
+    pub watch: std::sync::RwLock<Option<std::sync::Arc<crate::declverdicts::Shadow>>>,
 }
 
 impl<'p> ExportFile<'p> {

@@ -141,8 +141,6 @@ impl<'p> ExportFile<'p> {
         pass::say(format!(
             "nanoda: declaration {at}: the plain pass reached its limit ({steps} steps, {terms} new terms); fast pass"
         ));
-        #[cfg(feature = "controls")]
-        crate::declverdicts::forget_current_if_weakened();
         let fast = {
             let _fast = pass::begin(true, Some(pass::fast_limit()), true);
             catch_unwind(AssertUnwindSafe(|| self.check_declar_once(d))).map_err(|e| e.is::<pass::LimitReached>())
@@ -157,8 +155,6 @@ impl<'p> ExportFile<'p> {
                 if limit { "reached its limit" } else { "did not accept it" }
             )),
         }
-        #[cfg(feature = "controls")]
-        crate::declverdicts::forget_current_if_weakened();
         let _plain = pass::begin(false, None, false);
         self.check_declar_once(d)
     }
@@ -242,21 +238,21 @@ impl<'p> ExportFile<'p> {
         }
     }
 
-    /// One check, with the bookkeeping of declverdicts.rs: the position for the unfold record and, in shadow mode, the time and
-    /// the report of a rejection that the stored set would have hidden.
+    /// One check, with the bookkeeping of declverdicts.rs: the position for the read trace and, in a run with
+    /// `decl_verdicts`, the time and the count of a rejection, with the name where the set holds the key.
     fn check_at(&self, idx: usize, declar: &Declar<'p>) {
         crate::declverdicts::set_current(idx);
-        if crate::declverdicts::shadow().is_none() {
+        let Some(watch) = self.watch.read().unwrap_or_else(|e| e.into_inner()).clone() else {
             self.check_declar(declar);
             crate::declverdicts::trace_flush(idx);
             return
-        }
+        };
         let t = std::time::Instant::now();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_declar(declar)));
-        crate::declverdicts::shadow_time(idx, t.elapsed().as_secs_f64());
+        watch.time(idx, t.elapsed().as_secs_f64());
         crate::declverdicts::trace_flush(idx);
         if let Err(payload) = r {
-            crate::declverdicts::shadow_rejected(idx);
+            watch.rejected(idx);
             std::panic::resume_unwind(payload)
         }
     }
@@ -1532,15 +1528,6 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let (fun, args) = self.ctx.unfold_apps(e);
         let (name, levels) = self.ctx.try_const_info(fun)?;
         let (def_uparams, def_value) = self.env.get_declar_val(&name)?;
-        // The declaration verdicts' record: a check that reads the proof of a theorem depends on that proof, so the key of the
-        // declaration being checked must hold the theorem's full key (declverdicts.rs).
-        if crate::declverdicts::recording().is_some() {
-            if let Some(Declar::Theorem { .. }) = self.env.get_declar(&name) {
-                if let Some(i) = self.ctx.export_file.declars.get_index_of(&name) {
-                    crate::declverdicts::note_theorem_unfold(i);
-                }
-            }
-        }
         if self.ctx.read_levels(levels).len() == self.ctx.read_levels(def_uparams).len() {
             let def_val = self.ctx.subst_expr_levels(def_value, def_uparams, levels);
             Some(self.ctx.foldl_apps(def_val, args.into_iter()))

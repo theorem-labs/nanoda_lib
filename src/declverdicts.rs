@@ -1,22 +1,16 @@
 //! Declaration verdicts: a key for each declaration, the set of declarations that a run accepted, and the comparison
 //! that shadow mode prints. Nothing here changes a verdict: `ExportFile::check_declar` decides that, as before.
 //!
-//! The keys hold what a check of the declaration reads:
+//! The key holds what a check of the declaration reads:
 //!
 //!   content(d)  every field of the declaration, where each name, level and expression is replaced by its own
 //!               content digest, so the export's numbering does not enter the key.
-//!   sc(d)       the signature closure: a theorem's or an opaque's type, a definition's type and value, and sc of
-//!               every constant that those use. A check may unfold a definition, so a definition's value is part
-//!               of its signature.
 //!   env         the digests of the constants that the kernel looks up by name (PRIMS), which a declaration's own
 //!               syntax does not have to name.
 //!   key_a(d)    H(env, content(d), key_a of every constant that d uses): the full closure.
-//!   key_b(d)    H(env, content(d), sc of every constant that d uses): a changed proof of a theorem that d uses
-//!               does not change it.
 //!
-//! A record holds key_b and the key_a of each theorem whose proof the check of d unfolded (`unfolds`, filled by the
-//! hook in `TypeChecker::unfold_def`). A record applies to a declaration of another export when key_b is equal and
-//! each of those theorems has the same key_a there.
+//! A set holds the key A of each declaration that a run of this checker accepted. A declaration of another export
+//! whose key A is in the set may be left unchecked.
 //!
 //! An inductive type, its constructors and its recursors are separate declarations in nanoda, and nanoda checks
 //! each of them; they are separate records here. The whole-export work (the parse, the axiom audit, the recursor
@@ -208,7 +202,6 @@ pub const PRIMS: &[&str] = &[
 pub struct Keys {
     /// one entry per declaration, in the order of `ExportFile::declars`
     pub key_a: Vec<Dig>,
-    pub key_b: Vec<Dig>,
     pub names: Vec<String>,
     pub by_name: HashMap<String, usize>,
     pub env_fp: Dig,
@@ -217,24 +210,25 @@ pub struct Keys {
     pub blocks: usize,
     /// declarations with a dependency at or after their unit's position, and their dependents: checked again
     pub poisoned: usize,
+    /// declarations that name a constant without a declaration, and their dependents: no key, checked again
+    pub no_key: usize,
+    /// per declaration: the key comes from this run's nonce (a forward reference or no key), so it is never recorded
+    pub from_nonce: Vec<bool>,
     pub seconds: f64,
     /// DECLVERDICTS_TRACE only: what each key hashes, for the read trace's assertion (`Graph`)
     pub graph: Option<Graph>,
 }
 
 /// What the keys hash, kept for the read trace (DECLVERDICTS_TRACE): for each declaration, the parts (`PART_*`) that
-/// its content digest and its signature digest hash, set at the hash calls themselves; the dependencies after the
-/// block merge; each declaration's unit (the first member of its block, or itself); the primitives found.
+/// its content digest hashes, set at the hash calls themselves; the dependencies after the block merge; each
+/// declaration's unit (the first member of its block, or itself); the primitives found.
 pub struct Graph {
     pub content_parts: Vec<u8>,
-    pub sig_parts: Vec<u8>,
     pub deps: Vec<Vec<u32>>,
-    pub sig_deps: Vec<Vec<u32>>,
     pub unit: Vec<u32>,
     pub prims: Vec<u32>,
     pub poisoned: Vec<bool>,
     pub skippable: Vec<bool>,
-    pub theorem: Vec<bool>,
 }
 
 struct Build<'a, 'p> {
@@ -474,11 +468,10 @@ fn hint_code(h: ReducibilityHint) -> u64 {
     }
 }
 
-/// Controls only, built only with the cargo feature `controls`: DECLVERDICTS_WEAKEN=def_value leaves a definition's
-/// value out of its signature closure, DECLVERDICTS_WEAKEN=unfold makes a record apply without its unfold list, and
-/// the other values below each make the key or the record miss something a check reads, so that a test can show
-/// that shadow mode reports a disagreement. The report line names the weakening. A build without the feature, the
-/// one a grade runs, never reads the variable.
+/// Controls only, built only with the cargo feature `controls`: each value of DECLVERDICTS_WEAKEN below (block,
+/// printed_prims, exe_only, paths_only) makes the key or the identity miss something that a check reads, so that a
+/// test can show that shadow mode reports a disagreement. The report line names the weakening. A build without the
+/// feature, the one a grade runs, never reads the variable.
 #[cfg(feature = "controls")]
 pub fn weakened() -> Option<String> {
     std::env::var("DECLVERDICTS_WEAKEN").ok().filter(|v| !v.is_empty())
@@ -490,9 +483,19 @@ pub fn weakened() -> Option<String> {
     None
 }
 
-/// DECLVERDICTS_MEMSTAT=1 (measurement only): resident memory at each phase, from /proc/self/status.
+/// A variable that only the controls build (cargo feature `controls`) reads, for tests and measurements: the build
+/// that a grade runs never reads it, and the code behind it is left out there.
+fn controls_var(name: &str) -> Option<String> {
+    if cfg!(feature = "controls") {
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    } else {
+        None
+    }
+}
+
+/// DECLVERDICTS_MEMSTAT=1 (measurement only, controls build): resident memory at each phase, from /proc/self/status.
 pub fn memstat(tag: &str) {
-    if std::env::var("DECLVERDICTS_MEMSTAT").map(|v| !v.is_empty()).unwrap_or(false) {
+    if controls_var("DECLVERDICTS_MEMSTAT").is_some() {
         let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let f = |k: &str| s.lines().find(|l| l.starts_with(k)).map(|l| l[k.len()..].trim().to_string()).unwrap_or_default();
         static T0: OnceLock<std::time::Instant> = OnceLock::new();
@@ -503,15 +506,11 @@ pub fn memstat(tag: &str) {
 
 /// The keys of every declaration of `e`.
 pub fn keys_of(e: &ExportFile<'_>) -> Keys {
-    let drop_def_value = weakened().as_deref() == Some("def_value");
-    // DECLVERDICTS_WEAKEN=types: the signature digest leaves out the declaration's type, so a user's key B misses a
-    // changed type of what it uses (a control of the read trace only)
-    let drop_types = weakened().as_deref() == Some("types");
     let t0 = std::time::Instant::now();
     memstat("keys.start");
     let mut b = Build { e, nd: Vec::new(), ld: Vec::new(), ed: Vec::new() };
     b.digest_all();
-    if std::env::var("DECLVERDICTS_MEMSTAT").map(|v| !v.is_empty()).unwrap_or(false) {
+    if controls_var("DECLVERDICTS_MEMSTAT").is_some() {
         eprintln!("declverdicts: mem nodes names {} levels {} exprs {}; digests {} MiB",
                   b.nd.len(), b.ld.len(), b.ed.len(), (b.nd.len() + b.ld.len() + b.ed.len()) * 32 >> 20);
     }
@@ -528,22 +527,20 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
         let _ = d;
     }
     let mut content: Vec<Dig> = Vec::with_capacity(n);
-    let mut sig_content: Vec<Dig> = Vec::with_capacity(n);
     let mut deps: Vec<Vec<usize>> = Vec::with_capacity(n);
-    let mut sig_deps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    // a declaration that names a constant without a declaration in the export has no key: its key would not change
+    // with what that name later stands for (and the kernel refuses it in any case)
+    let mut no_key: Vec<bool> = Vec::with_capacity(n);
     let mut names: Vec<String> = Vec::with_capacity(n);
     // the parts each digest hashes (PART_*), set beside each hash call below; the read trace checks reads against them
     let mut content_parts: Vec<u8> = Vec::with_capacity(n);
-    let mut sig_parts: Vec<u8> = Vec::with_capacity(n);
     for (_, d) in e.declars.iter() {
         let info = d.info();
         let uparams = e.dag.uparams.get_index(info.uparams.idx()).cloned().unwrap();
-        // sig_refs: what the signature part names; val_refs: what only the rest names (a theorem's or an opaque's
-        // value, a definition's value under the def_value fault); refs = both
+        // refs: what the declaration names
         gen += 1;
-        let mut sig_refs: Vec<u32> = Vec::new();
-        let mut val_refs: Vec<u32> = Vec::new();
-        walk_refs(e, info.ty.idx(), &mut stamp, gen, &mut stack, &mut sig_refs);
+        let mut refs: Vec<u32> = Vec::new();
+        walk_refs(e, info.ty.idx(), &mut stamp, gen, &mut stack, &mut refs);
         let mut h = Hasher::new(decl_tag(d));
         h.dig(&b.nd[info.name.idx()]).num(uparams.len() as u64);
         for l in uparams.iter() {
@@ -551,89 +548,53 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
         }
         h.dig(&b.ed[info.ty.idx()]);
         let mut cp: u8 = PART_HEAD;
-        let mut sp: u8 = 0;
-        // the signature part: everything but a theorem's or an opaque's value
-        let mut sh = Hasher::new(decl_tag(d));
-        sh.dig(&b.nd[info.name.idx()]).num(uparams.len() as u64);
-        for l in uparams.iter() {
-            sh.dig(&b.ld[l.idx()]);
-        }
-        if !drop_types {
-            sh.dig(&b.ed[info.ty.idx()]);
-            sp |= PART_HEAD;
-        }
         match d {
             Declar::Theorem { val, .. } | Declar::Opaque { val, .. } => {
                 h.dig(&b.ed[val.idx()]);
                 cp |= PART_VALUE;
-                walk_refs(e, val.idx(), &mut stamp, gen, &mut stack, &mut val_refs);
+                walk_refs(e, val.idx(), &mut stamp, gen, &mut stack, &mut refs);
             }
             Declar::Definition { val, hint, .. } => {
                 h.dig(&b.ed[val.idx()]).num(hint_code(*hint));
                 cp |= PART_VALUE | PART_HINT;
-                if !drop_def_value {
-                    sh.dig(&b.ed[val.idx()]).num(hint_code(*hint));
-                    sp |= PART_VALUE | PART_HINT;
-                    walk_refs(e, val.idx(), &mut stamp, gen, &mut stack, &mut sig_refs);
-                } else {
-                    walk_refs(e, val.idx(), &mut stamp, gen, &mut stack, &mut val_refs);
-                }
+                walk_refs(e, val.idx(), &mut stamp, gen, &mut stack, &mut refs);
             }
             Declar::Axiom { .. } | Declar::Quot { .. } => {}
             Declar::Inductive(i) => {
                 for (tag, arr) in [(b"ind.all\0", &i.all_ind_names), (b"ind.ctor", &i.all_ctor_names)] {
                     h.bytes(tag).num(arr.len() as u64);
-                    sh.bytes(tag).num(arr.len() as u64);
                     for nm in arr.iter() {
                         h.dig(&b.nd[nm.idx()]);
-                        sh.dig(&b.nd[nm.idx()]);
                     }
                 }
                 h.num(i.is_recursive as u64).num(i.is_nested as u64).num(i.num_params as u64).num(i.num_indices as u64);
-                sh.num(i.is_recursive as u64).num(i.is_nested as u64).num(i.num_params as u64)
-                    .num(i.num_indices as u64);
                 cp |= PART_RULE;
-                sp |= PART_RULE;
             }
             Declar::Constructor(c) => {
                 h.dig(&b.nd[c.inductive_name.idx()]).num(c.ctor_idx as u64).num(c.num_params as u64)
                     .num(c.num_fields as u64);
-                sh.dig(&b.nd[c.inductive_name.idx()]).num(c.ctor_idx as u64).num(c.num_params as u64)
-                    .num(c.num_fields as u64);
-                sig_refs.push(c.inductive_name.idx() as u32);
+                refs.push(c.inductive_name.idx() as u32);
                 cp |= PART_RULE;
-                sp |= PART_RULE;
             }
             Declar::Recursor(r) => {
                 h.num(r.all_inductives.len() as u64);
-                sh.num(r.all_inductives.len() as u64);
                 for nm in r.all_inductives.iter() {
                     h.dig(&b.nd[nm.idx()]);
-                    sh.dig(&b.nd[nm.idx()]);
-                    sig_refs.push(nm.idx() as u32);
+                    refs.push(nm.idx() as u32);
                 }
                 h.num(r.num_params as u64).num(r.num_indices as u64).num(r.num_motives as u64)
-                    .num(r.num_minors as u64).num(r.is_k as u64).num(r.rec_rules.len() as u64);
-                sh.num(r.num_params as u64).num(r.num_indices as u64).num(r.num_motives as u64)
                     .num(r.num_minors as u64).num(r.is_k as u64).num(r.rec_rules.len() as u64);
                 for rule in r.rec_rules.iter() {
                     h.dig(&b.nd[rule.ctor_name.idx()]).num(rule.ctor_telescope_size_wo_params as u64)
                         .dig(&b.ed[rule.val.idx()]);
-                    sh.dig(&b.nd[rule.ctor_name.idx()]).num(rule.ctor_telescope_size_wo_params as u64)
-                        .dig(&b.ed[rule.val.idx()]);
-                    sig_refs.push(rule.ctor_name.idx() as u32);
-                    walk_refs(e, rule.val.idx(), &mut stamp, gen, &mut stack, &mut sig_refs);
+                    refs.push(rule.ctor_name.idx() as u32);
+                    walk_refs(e, rule.val.idx(), &mut stamp, gen, &mut stack, &mut refs);
                 }
                 cp |= PART_RULE;
-                sp |= PART_RULE;
             }
         }
-        let mut refs = sig_refs.clone();
-        refs.extend_from_slice(&val_refs);
         content.push(h.out());
-        sig_content.push(sh.out());
         content_parts.push(cp);
-        sig_parts.push(sp);
         names.push(name_string(e, info.name));
         let me = names.len() - 1;
         let resolve = |v: Vec<u32>, me: usize| -> Vec<usize> {
@@ -646,8 +607,8 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             out.dedup();
             out
         };
+        no_key.push(refs.iter().any(|x| !name_to_decl.contains_key(x)));
         deps.push(resolve(refs, me));
-        sig_deps.push(resolve(sig_refs, me));
     }
     // the per-expression digests and the walk's tables are not needed past this point: free them before the checks
     drop(b);
@@ -710,6 +671,12 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             continue;
         }
         blocks += 1;
+        // the block's digest holds every member's content: one member without a key leaves the block without keys
+        if ms.iter().any(|&m| no_key[m]) {
+            for &m in ms {
+                no_key[m] = true;
+            }
+        }
         let digest_of = |tag: &[u8], parts: &Vec<Dig>| -> Dig {
             let mut v = parts.clone();
             v.sort_unstable();
@@ -721,23 +688,15 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             h.out()
         };
         let block = digest_of(b"block", &ms.iter().map(|&m| content[m]).collect());
-        let block_sig = digest_of(b"block-sig", &ms.iter().map(|&m| sig_content[m]).collect());
-        let outside = |v: &Vec<Vec<usize>>| -> Vec<usize> {
-            let mut o: Vec<usize> = ms.iter().flat_map(|&m| v[m].iter().copied()).filter(|&j| root[j] != *r).collect();
-            o.sort_unstable();
-            o.dedup();
-            o
-        };
-        let (bdeps, bsig_deps) = (outside(&deps), outside(&sig_deps));
+        let mut bdeps: Vec<usize> =
+            ms.iter().flat_map(|&m| deps[m].iter().copied()).filter(|&j| root[j] != *r).collect();
+        bdeps.sort_unstable();
+        bdeps.dedup();
         for &m in ms {
             let mut h = Hasher::new(b"member");
             h.dig(&block).dig(&content[m]);
             content[m] = h.out();
-            let mut h = Hasher::new(b"member-sig");
-            h.dig(&block_sig).dig(&sig_content[m]);
-            sig_content[m] = h.out();
             deps[m] = bdeps.clone();
-            sig_deps[m] = bsig_deps.clone();
         }
     }
     // Closures, in the export's order. nanoda checks a declaration against the declarations before it only
@@ -756,7 +715,6 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
         h.out()
     };
     let mut full: Vec<Dig> = vec![[0u8; 32]; n];
-    let mut sigc: Vec<Dig> = vec![[0u8; 32]; n];
     let mut poisoned = vec![false; n];
     // DECLVERDICTS_WEAKEN=block reproduces the key before blocks (a control only): a later dependency counts by its
     // name alone, as that key did, instead of poisoning.
@@ -767,32 +725,28 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     };
     for i in 0..n {
         let first = root[i];
+        // no key where a dependency has none (it came earlier, or is a forward reference, poisoned below)
+        if !no_key[i] && deps[i].iter().any(|&j| no_key[j]) {
+            no_key[i] = true;
+        }
+        if no_key[i] {
+            full[i] = poison(b"poison-full", i);
+            continue;
+        }
         if drop_blocks {
-            let pick = |v: &Vec<usize>, c: &Vec<Dig>| -> Vec<Dig> {
-                let mut ds: Vec<Dig> = v.iter().map(|&j| if j < i { c[j] } else { by_name_only(j) }).collect();
-                ds.sort_unstable();
-                ds
-            };
-            let (ds, ss) = (pick(&deps[i], &full), pick(&sig_deps[i], &sigc));
+            let mut ds: Vec<Dig> = deps[i].iter().map(|&j| if j < i { full[j] } else { by_name_only(j) }).collect();
+            ds.sort_unstable();
             let mut h = Hasher::new(b"full");
             h.dig(&content[i]).num(ds.len() as u64);
             for d in &ds {
                 h.dig(d);
             }
             full[i] = h.out();
-            let mut h = Hasher::new(b"sigclosure");
-            h.dig(&sig_content[i]).num(ss.len() as u64);
-            for d in &ss {
-                h.dig(d);
-            }
-            sigc[i] = h.out();
             continue;
         }
-        let late = deps[i].iter().chain(sig_deps[i].iter()).any(|&j| j >= first);
-        if late || deps[i].iter().chain(sig_deps[i].iter()).any(|&j| poisoned[j]) {
+        if deps[i].iter().any(|&j| j >= first || poisoned[j]) {
             poisoned[i] = true;
             full[i] = poison(b"poison-full", i);
-            sigc[i] = poison(b"poison-sig", i);
             continue;
         }
         let mut ds: Vec<Dig> = deps[i].iter().map(|&j| full[j]).collect();
@@ -803,16 +757,14 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
             h.dig(d);
         }
         full[i] = h.out();
-        let mut ds: Vec<Dig> = sig_deps[i].iter().map(|&j| sigc[j]).collect();
-        ds.sort_unstable();
-        let mut h = Hasher::new(b"sigclosure");
-        h.dig(&sig_content[i]).num(ds.len() as u64);
-        for d in &ds {
-            h.dig(d);
-        }
-        sigc[i] = h.out();
     }
     let n_poisoned = poisoned.iter().filter(|x| **x).count();
+    // from here on a declaration without a key is treated as a poisoned one: a key from the nonce, never skipped,
+    // never recorded; the report counts the two apart
+    let n_no_key = no_key.iter().filter(|x| **x).count();
+    for i in 0..n {
+        poisoned[i] |= no_key[i];
+    }
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(n);
     for (i, nm) in names.iter().enumerate() {
         by_name.insert(nm.clone(), i);
@@ -851,50 +803,34 @@ pub fn keys_of(e: &ExportFile<'_>) -> Keys {
     }
     let env_fp = fh.out();
     let mut key_a = Vec::with_capacity(n);
-    let mut key_b = Vec::with_capacity(n);
     for i in 0..n {
         if poisoned[i] {
             key_a.push(poison(b"poison-keyA", i));
-            key_b.push(poison(b"poison-keyB", i));
             continue;
         }
         let mut h = Hasher::new(b"keyA");
         h.dig(&env_fp).dig(&full[i]);
         key_a.push(h.out());
-        let mut ds: Vec<Dig> =
-            deps[i].iter().map(|&j| if drop_blocks && j >= i { by_name_only(j) } else { sigc[j] }).collect();
-        ds.sort_unstable();
-        let mut h = Hasher::new(b"keyB");
-        h.dig(&env_fp).dig(&content[i]).num(ds.len() as u64);
-        for d in &ds {
-            h.dig(d);
-        }
-        key_b.push(h.out());
     }
     memstat("keys.end");
     let graph = if trace_on() {
         let to32 = |v: &Vec<Vec<usize>>| -> Vec<Vec<u32>> {
             v.iter().map(|x| x.iter().map(|&j| j as u32).collect()).collect()
         };
-        let kinds: Vec<(bool, bool)> = e.declars.values()
-            .map(|d| (skippable(d), matches!(d, Declar::Theorem { .. }))).collect();
         Some(Graph {
             content_parts,
-            sig_parts,
             deps: to32(&deps),
-            sig_deps: to32(&sig_deps),
             // under the block fault each member is a unit of its own, as its key then is
             unit: (0..n).map(|i| if drop_blocks { i as u32 } else { root[i] as u32 }).collect(),
             prims: prims_found,
             poisoned: poisoned.clone(),
-            skippable: kinds.iter().map(|k| k.0).collect(),
-            theorem: kinds.iter().map(|k| k.1).collect(),
+            skippable: e.declars.values().map(|d| skippable(d)).collect(),
         })
     } else {
         None
     };
-    Keys { key_a, key_b, names, by_name, env_fp, prims_absent, blocks, poisoned: n_poisoned,
-           seconds: t0.elapsed().as_secs_f64(), graph }
+    Keys { key_a, names, by_name, env_fp, prims_absent, blocks, poisoned: n_poisoned, no_key: n_no_key,
+           from_nonce: poisoned, seconds: t0.elapsed().as_secs_f64(), graph }
 }
 
 fn decl_tag(d: &Declar<'_>) -> &'static [u8] {
@@ -910,71 +846,21 @@ fn decl_tag(d: &Declar<'_>) -> &'static [u8] {
     }
 }
 
-// ------------------------------------------------------------------ what each check unfolded
+// ------------------------------------------------------------------ the declaration each thread checks
 
 use std::cell::Cell;
 use std::sync::OnceLock;
 
 thread_local! {
-    /// the declaration that this thread checks now, as a position in `ExportFile::declars`
+    /// the declaration that this thread checks now, as a position in `ExportFile::declars` (the read trace only)
     static CURRENT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-static RECORD: OnceLock<Unfolds> = OnceLock::new();
-
-/// Switch the recording on. Call it before any check; `check_declar` and `unfold_def` do nothing without it.
-pub fn start_recording() {
-    let _ = RECORD.set(Unfolds::new());
-}
-
-pub fn recording() -> Option<&'static Unfolds> {
-    RECORD.get()
-}
-
-/// `ExportFile::check_declar` calls this with the position of the declaration it is about to check.
+/// `ExportFile::check_at` calls this with the position of the declaration it is about to check.
 pub fn set_current(i: usize) {
-    if RECORD.get().is_some() {
+    if trace_on() {
         CURRENT.with(|c| c.set(i));
-        if trace_on() {
-            READS.with(|r| r.borrow_mut().clear());
-            UNF.with(|u| u.borrow_mut().clear());
-        }
-    }
-}
-
-/// A control only, built only with the cargo feature `controls` (DECLVERDICTS_WEAKEN=lastpass): forget what the
-/// current declaration's check has unfolded so far, as a record of the deciding pass alone would.
-/// `ExportFile::check_declar` calls it when a pass is abandoned.
-#[cfg(feature = "controls")]
-pub fn forget_current_if_weakened() {
-    if weakened().as_deref() == Some("lastpass") {
-        if let Some(u) = RECORD.get() {
-            let c = CURRENT.with(|c| c.get());
-            u.rows.lock().unwrap().retain(|(x, _)| *x != c);
-            UNF.with(|u| u.borrow_mut().clear());
-        }
-    }
-}
-
-/// `TypeChecker::unfold_def` calls this when it unfolds the proof of a theorem.
-pub fn note_theorem_unfold(theorem: usize) {
-    if let Some(u) = RECORD.get() {
-        let c = CURRENT.with(|c| c.get());
-        if c != usize::MAX {
-            // A control only, built only with the cargo feature `controls` (DECLVERDICTS_WEAKEN=shared_cache): a
-            // theorem that an earlier check (of another declaration) already unfolded is not recorded again, as if
-            // a cache shared between declarations answered the later check.
-            #[cfg(feature = "controls")]
-            if weakened().as_deref() == Some("shared_cache")
-                && u.rows.lock().unwrap().iter().any(|(x, t)| *t == theorem && *x != c)
-            {
-                return;
-            }
-            u.note(c, theorem);
-            if trace_on() {
-                UNF.with(|u| u.borrow_mut().push(theorem as u32));
-            }
-        }
+        READS.with(|r| r.borrow_mut().clear());
     }
 }
 
@@ -982,12 +868,10 @@ pub fn note_theorem_unfold(theorem: usize) {
 //
 // DECLVERDICTS_TRACE=1 (measurement only): every read of the environment by a check is noted with the part it read
 // (Env, env.rs: get_old_declar, the inductive accessors, get_declar_val; TypeChecker::get_applied_def for a hint).
-// After each check of a skippable declaration d, each read is tested against what d's keys hash: key A covers the
-// content of d's unit and of everything reachable from it by dependencies; key B covers d's content and the
-// signature part of everything reachable from d's dependencies by signature dependencies, plus the content closure of
-// each theorem whose proof d's check unfolded (its record holds that theorem's key A); both cover the content
-// closure of the kernel's primitives (the environment fingerprint). The parts each digest hashes are flags set beside
-// the hash calls in `keys_of`, so a key that leaves a part out (a fault) shows up as an uncovered read.
+// After each check of a skippable declaration d, each read is tested against what d's key A hashes: the content of
+// d's unit and of everything reachable from it by dependencies, and the content closure of the kernel's primitives
+// (the environment fingerprint). The parts each digest hashes are flags set beside the hash calls in `keys_of`, so
+// a key that leaves a part out (a fault) shows up as an uncovered read.
 
 /// kind, universe parameters and type (Env::get_declar)
 pub const PART_HEAD: u8 = 1;
@@ -1009,7 +893,7 @@ fn part_name(p: u8) -> &'static str {
 }
 
 static TRACE_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var("DECLVERDICTS_TRACE").map(|v| !v.is_empty()).unwrap_or(false));
+    std::sync::LazyLock::new(|| controls_var("DECLVERDICTS_TRACE").is_some());
 
 pub fn trace_on() -> bool {
     *TRACE_ON
@@ -1018,8 +902,6 @@ pub fn trace_on() -> bool {
 thread_local! {
     /// the current check's reads: entry position -> parts read
     static READS: std::cell::RefCell<FxHashMap<u32, u8>> = std::cell::RefCell::new(new_fx_hash_map());
-    /// the theorems whose proof the current check unfolded (as the record has them)
-    static UNF: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// the search's marks, one per declaration, and the current mark
     static MARKS: std::cell::RefCell<(Vec<u32>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
@@ -1051,7 +933,6 @@ pub struct Cover {
     g: Graph,
     names: Vec<String>,
     unit_deps: Vec<Vec<u32>>,
-    unit_sig: Vec<Vec<u32>>,
     env_unit: Vec<bool>,
     traced: std::sync::atomic::AtomicU64,
     asserted: std::sync::atomic::AtomicU64,
@@ -1060,9 +941,7 @@ pub struct Cover {
     by_env: std::sync::atomic::AtomicU64,
     temp: std::sync::atomic::AtomicU64,
     unc_a: [std::sync::atomic::AtomicU64; 4],
-    unc_b: [std::sync::atomic::AtomicU64; 4],
     decls_a: std::sync::atomic::AtomicU64,
-    decls_b: std::sync::atomic::AtomicU64,
     examples: Mutex<Vec<String>>,
 }
 
@@ -1082,7 +961,6 @@ pub fn start_trace(g: Graph, names: Vec<String>) {
     use std::sync::atomic::AtomicU64;
     let n = g.unit.len();
     let mut unit_deps: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut unit_sig: Vec<Vec<u32>> = vec![Vec::new(); n];
     for i in 0..n {
         let u = g.unit[i] as usize;
         for &j in &g.deps[i] {
@@ -1091,14 +969,8 @@ pub fn start_trace(g: Graph, names: Vec<String>) {
                 unit_deps[u].push(v);
             }
         }
-        for &j in &g.sig_deps[i] {
-            let v = g.unit[j as usize];
-            if v as usize != u {
-                unit_sig[u].push(v);
-            }
-        }
     }
-    for v in unit_deps.iter_mut().chain(unit_sig.iter_mut()) {
+    for v in unit_deps.iter_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -1114,9 +986,9 @@ pub fn start_trace(g: Graph, names: Vec<String>) {
     }
     let z = || AtomicU64::new(0);
     let _ = COVER.set(Cover {
-        g, names, unit_deps, unit_sig, env_unit,
+        g, names, unit_deps, env_unit,
         traced: z(), asserted: z(), reads: [z(), z(), z(), z()], own: z(), by_env: z(), temp: z(),
-        unc_a: [z(), z(), z(), z()], unc_b: [z(), z(), z(), z()], decls_a: z(), decls_b: z(),
+        unc_a: [z(), z(), z(), z()], decls_a: z(),
         examples: Mutex::new(Vec::new()),
     });
 }
@@ -1173,7 +1045,6 @@ pub fn trace_flush(d: usize) {
         None => return,
     };
     let reads: Vec<(u32, u8)> = READS.with(|r| r.borrow_mut().drain().collect());
-    let unf: Vec<u32> = UNF.with(|u| std::mem::take(&mut *u.borrow_mut()));
     c.traced.fetch_add(1, Relaxed);
     for &(_, p) in &reads {
         for bit in [PART_HEAD, PART_VALUE, PART_HINT, PART_RULE] {
@@ -1209,84 +1080,34 @@ pub fn trace_flush(d: usize) {
     if need.is_empty() {
         return;
     }
-    let report = |key: &str, left: &[(u32, u8)], unc: &[std::sync::atomic::AtomicU64; 4],
-                      decls: &std::sync::atomic::AtomicU64| {
-        if left.is_empty() {
-            return;
-        }
-        decls.fetch_add(1, Relaxed);
-        for &(_, bit) in left {
-            unc[part_slot(bit)].fetch_add(1, Relaxed);
-        }
-        let mut ex = c.examples.lock().unwrap();
-        for &(n, bit) in left.iter().take(3) {
-            if ex.len() < 40 {
-                ex.push(format!("declverdicts: UNCOVERED {} {} reads the {} of {}", key, c.names[d], part_name(bit),
-                                c.names[n as usize]));
-            }
-        }
-    };
     // key A: the content closure of d's unit
-    {
-        let mut left: Vec<(u32, u8)> = Vec::new();
-        let mut want: FxHashMap<u32, ()> = new_fx_hash_map();
-        for &(n, bit) in &need {
-            if g.content_parts[n as usize] & bit != 0 {
-                want.insert(g.unit[n as usize], ());
-            }
+    let mut left: Vec<(u32, u8)> = Vec::new();
+    let mut want: FxHashMap<u32, ()> = new_fx_hash_map();
+    for &(n, bit) in &need {
+        if g.content_parts[n as usize] & bit != 0 {
+            want.insert(g.unit[n as usize], ());
         }
-        reach(&[ud], &c.unit_deps, &mut want);
-        for &(n, bit) in &need {
-            let un = g.unit[n as usize];
-            if g.content_parts[n as usize] & bit == 0 || want.contains_key(&un) {
-                left.push((n, bit));
-            }
-        }
-        report("keyA", &left, &c.unc_a, &c.decls_a);
     }
-    // key B: the signature closure of d's dependencies, then the content closure of each unfolded theorem
-    {
-        let mut want: FxHashMap<u32, ()> = new_fx_hash_map();
-        for &(n, bit) in &need {
-            if g.sig_parts[n as usize] & bit != 0 {
-                want.insert(g.unit[n as usize], ());
-            }
+    reach(&[ud], &c.unit_deps, &mut want);
+    for &(n, bit) in &need {
+        let un = g.unit[n as usize];
+        if g.content_parts[n as usize] & bit == 0 || want.contains_key(&un) {
+            left.push((n, bit));
         }
-        let mut starts: Vec<u32> = g.deps[d].iter().map(|&j| g.unit[j as usize]).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        reach(&starts, &c.unit_sig, &mut want);
-        let mut rest: Vec<(u32, u8)> = Vec::new();
-        for &(n, bit) in &need {
-            let un = g.unit[n as usize];
-            if g.sig_parts[n as usize] & bit == 0 || want.contains_key(&un) {
-                rest.push((n, bit));
-            }
+    }
+    if left.is_empty() {
+        return;
+    }
+    c.decls_a.fetch_add(1, Relaxed);
+    for &(_, bit) in &left {
+        c.unc_a[part_slot(bit)].fetch_add(1, Relaxed);
+    }
+    let mut ex = c.examples.lock().unwrap();
+    for &(n, bit) in left.iter().take(3) {
+        if ex.len() < 40 {
+            ex.push(format!("declverdicts: UNCOVERED keyA {} reads the {} of {}", c.names[d], part_name(bit),
+                            c.names[n as usize]));
         }
-        let mut left: Vec<(u32, u8)> = Vec::new();
-        if !rest.is_empty() {
-            let mut want: FxHashMap<u32, ()> = new_fx_hash_map();
-            for &(n, bit) in &rest {
-                if g.content_parts[n as usize] & bit != 0 {
-                    want.insert(g.unit[n as usize], ());
-                }
-            }
-            let mut starts: Vec<u32> = unf.iter().map(|&t| g.unit[t as usize]).collect();
-            starts.sort_unstable();
-            starts.dedup();
-            if starts.is_empty() {
-                left = rest;
-            } else {
-                reach(&starts, &c.unit_deps, &mut want);
-                for &(n, bit) in &rest {
-                    let un = g.unit[n as usize];
-                    if g.content_parts[n as usize] & bit == 0 || want.contains_key(&un) {
-                        left.push((n, bit));
-                    }
-                }
-            }
-        }
-        report("keyB", &left, &c.unc_b, &c.decls_b);
     }
 }
 
@@ -1302,7 +1123,6 @@ pub fn trace_report() -> Option<String> {
     };
     let r: Vec<u64> = c.reads.iter().map(|x| x.load(Relaxed)).collect();
     let ua: Vec<u64> = c.unc_a.iter().map(|x| x.load(Relaxed)).collect();
-    let ub: Vec<u64> = c.unc_b.iter().map(|x| x.load(Relaxed)).collect();
     let total: u64 = r.iter().sum();
     let mut s = String::new();
     for l in c.examples.lock().unwrap().iter() {
@@ -1316,87 +1136,25 @@ pub fn trace_report() -> Option<String> {
     s.push_str(&format!(
         "declverdicts: trace{}: checks traced {}, asserted {} (skippable, not poisoned); reads {} (type {}, value {}, \
          hint {}, rules {}); own unit {}, primitives' closure {}, nested-extension reads {}; \
-         key A uncovered {} in {} declarations (type {}, value {}, hint {}, rules {}); \
-         key B uncovered {} in {} declarations (type {}, value {}, hint {}, rules {})",
+         key A uncovered {} in {} declarations (type {}, value {}, hint {}, rules {})",
         weakened().map(|w| format!(" (KEY WEAKENED ON PURPOSE: {})", w)).unwrap_or_default(),
         c.traced.load(Relaxed), c.asserted.load(Relaxed), total, r[0], r[1], r[2], r[3],
         c.own.load(Relaxed), c.by_env.load(Relaxed), c.temp.load(Relaxed),
-        ua.iter().sum::<u64>(), c.decls_a.load(Relaxed), ua[0], ua[1], ua[2], ua[3],
-        ub.iter().sum::<u64>(), c.decls_b.load(Relaxed), ub[0], ub[1], ub[2], ub[3]));
+        ua.iter().sum::<u64>(), c.decls_a.load(Relaxed), ua[0], ua[1], ua[2], ua[3]));
     Some(s)
-}
-
-/// The theorems whose proof a check unfolded, as `TypeChecker::unfold_def` records them: (the declaration that is
-/// being checked, the theorem). A thread checks one declaration at a time (tc.rs:941-942).
-pub struct Unfolds {
-    rows: Mutex<Vec<(usize, usize)>>,
-}
-
-impl Unfolds {
-    pub fn new() -> Self {
-        Unfolds { rows: Mutex::new(Vec::new()) }
-    }
-
-    pub fn note(&self, checked: usize, theorem: usize) {
-        self.rows.lock().unwrap().push((checked, theorem));
-    }
-
-    /// per checked declaration, the theorems it unfolded, sorted and without repeats
-    pub fn by_declar(&self, n: usize) -> Vec<Vec<usize>> {
-        let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
-        // a row of another export (unit tests check several in one process) is left out
-        for (c, t) in self.rows.lock().unwrap().iter() {
-            if let (Some(v), true) = (out.get_mut(*c), *t < n) {
-                v.push(*t);
-            }
-        }
-        for v in out.iter_mut() {
-            v.sort_unstable();
-            v.dedup();
-        }
-        out
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.lock().unwrap().len()
-    }
-
-    /// Tests only: forget every row.
-    #[cfg(test)]
-    pub(crate) fn clear(&self) {
-        self.rows.lock().unwrap().clear()
-    }
-
-    /// Tests only: how many times the check of `checked` noted an unfold of `theorem`, repeats included.
-    #[cfg(test)]
-    pub(crate) fn count(&self, checked: usize, theorem: usize) -> usize {
-        self.rows.lock().unwrap().iter().filter(|r| **r == (checked, theorem)).count()
-    }
 }
 
 // ------------------------------------------------------------------ the accepted set
 
-/// What a record says, and what a skipped declaration carries into the next set unchanged.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Record {
-    /// `b KEYB [KEYA_T ...]`: checked with the unfold record on; the key A of each theorem the check unfolded (the
-    /// list may be empty: the check unfolded no theorem).
-    B(Vec<Dig>),
-    /// `a KEYA`: no unfold data (a checker without the hook); the record applies only where key A is equal.
-    A,
-}
-
 pub struct AcceptedSet {
     pub identity: String,
-    /// key B -> unfolded theorems
-    pub b: HashMap<Dig, Vec<Dig>>,
-    /// key A of the records without unfold data
+    /// the key A of each declaration that the run accepted
     pub a: std::collections::HashSet<Dig>,
 }
 
 /// The text form. Line 1: `declverdicts 3 <identity> <count> <sha256 of the record lines>`.
-/// Each further line is `a KEYA` (`Record::A`), a digest of 256 bits as 64 hex digits. Only key A decides a skip;
-/// a `b` line, or a set of another format, is refused.
+/// Each further line is `a KEYA`, a digest of 256 bits as 64 hex digits. A line of another kind (the `b` lines of
+/// format 2), or a set of another format, is refused.
 impl AcceptedSet {
     pub fn read(path: &str, identity: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
@@ -1417,7 +1175,6 @@ impl AcceptedSet {
         if got_hex != head[4] {
             return Err("the body does not match the sha256 in its header: truncated or changed".into());
         }
-        let b = HashMap::new();
         let mut a = std::collections::HashSet::new();
         let mut count = 0usize;
         for line in lines {
@@ -1429,7 +1186,6 @@ impl AcceptedSet {
             let kind = it.next().unwrap_or("");
             let key = unhex(it.next().unwrap_or("")).ok_or("unreadable key")?;
             match kind {
-                "b" => return Err("a `b` record: only key A decides a skip".into()),
                 "a" => {
                     if it.next().is_some() {
                         return Err("an `a` record holds one key".into());
@@ -1442,17 +1198,15 @@ impl AcceptedSet {
         if count != want {
             return Err(format!("the header counts {} records, the body holds {}", want, count));
         }
-        Ok(AcceptedSet { identity: identity.to_string(), b, a })
+        Ok(AcceptedSet { identity: identity.to_string(), a })
     }
 
-    /// `records[i]` is `None` for a declaration that no record may stand for (not skippable). Returns the count.
-    pub fn write(path: &str, identity: &str, keys: &Keys, records: &[Option<Record>]) -> Result<usize, String> {
+    /// Writes the key A of each declaration `i` with `recorded[i]`. Returns the count.
+    pub fn write(path: &str, identity: &str, keys: &Keys, recorded: &[bool]) -> Result<usize, String> {
         let mut lines: Vec<String> = Vec::new();
-        for i in 0..keys.key_b.len() {
-            match &records[i] {
-                None => {}
-                Some(Record::B(_)) => return Err("a `b` record cannot be written: only key A decides a skip".into()),
-                Some(Record::A) => lines.push(format!("a {}", hex(&keys.key_a[i]))),
+        for i in 0..keys.key_a.len() {
+            if recorded[i] {
+                lines.push(format!("a {}", hex(&keys.key_a[i])));
             }
         }
         lines.sort();
@@ -1472,23 +1226,6 @@ impl AcceptedSet {
             .map_err(|e| format!("{}: {}", tmp, e))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("{}: {}", path, e))?;
         Ok(count)
-    }
-}
-
-/// The rule that decides a skip: a declaration may be skipped when the set holds its key A.
-pub struct KeyASet;
-
-impl KeyASet {
-    pub fn of(_keys: &Keys) -> Self {
-        KeyASet
-    }
-
-    /// The record under which declaration `i` may be skipped, if any: its key A, and nothing else.
-    pub fn applies(&self, set: &AcceptedSet, keys: &Keys, i: usize) -> Option<Record> {
-        if set.a.contains(&keys.key_a[i]) {
-            return Some(Record::A);
-        }
-        None
     }
 }
 
@@ -1568,7 +1305,7 @@ pub fn mapped_files_digest() -> Result<String, String> {
         let d: String = h.finish().iter().map(|b| format!("{:02x}", b)).collect();
         all.push_str(&format!("{} {}\n", d, f));
     }
-    if std::env::var("DECLVERDICTS_PRINT_FILES").is_ok() {
+    if controls_var("DECLVERDICTS_PRINT_FILES").is_some() {
         print!("{}", all);
     }
     Ok(all)
@@ -1580,43 +1317,40 @@ pub fn skippable(d: &Declar<'_>) -> bool {
     matches!(d, Declar::Theorem { .. } | Declar::Definition { .. } | Declar::Opaque { .. } | Declar::Axiom { .. })
 }
 
-/// Shadow mode's findings, filled while the checks run.
+/// The watch of one run with `decl_verdicts`, filled while the checks run: the declarations whose key the set holds
+/// and that this run checks anyway (in shadow mode every one, in skip mode the sample), their check time, and the
+/// rejections.
 pub struct Shadow {
-    pub would_skip: Vec<bool>,
+    pub watch: Vec<bool>,
     pub names: Vec<String>,
-    pub seconds_would_skip: Mutex<f64>,
+    pub seconds_watched: Mutex<f64>,
     pub seconds_all: Mutex<f64>,
+    /// declarations whose fresh check rejected them: all, and the watched ones (the disagreements)
+    pub rejected: [std::sync::atomic::AtomicU64; 2],
 }
 
-static SHADOW: OnceLock<Shadow> = OnceLock::new();
-
-pub fn shadow() -> Option<&'static Shadow> {
-    SHADOW.get()
+/// Sets the watch of `e`'s checks (`ExportFile::watch`): `run` sets it before the checks and clears it after them.
+fn set_shadow(e: &ExportFile<'_>, s: Option<std::sync::Arc<Shadow>>) {
+    *e.watch.write().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
-/// Called around each check in shadow mode: `before` returns whether the set would skip `i`; `after` adds the time.
-pub fn shadow_time(i: usize, seconds: f64) {
-    if let Some(s) = SHADOW.get() {
-        *s.seconds_all.lock().unwrap() += seconds;
-        if s.would_skip[i] {
-            *s.seconds_would_skip.lock().unwrap() += seconds;
+impl Shadow {
+    /// Adds one check's time.
+    pub fn time(&self, i: usize, seconds: f64) {
+        *self.seconds_all.lock().unwrap_or_else(|e| e.into_inner()) += seconds;
+        if self.watch[i] {
+            *self.seconds_watched.lock().unwrap_or_else(|e| e.into_inner()) += seconds;
         }
     }
-}
 
-/// Shadow mode: declarations whose fresh check rejected them, all and those the set would have skipped.
-static REJECTED: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
-
-/// A fresh check rejected a declaration. If the set would have skipped it, the key missed something the check read:
-/// a disagreement, named here and counted in the report line that `run` prints before the run's nonzero exit.
-pub fn shadow_rejected(i: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if let Some(s) = SHADOW.get() {
-        REJECTED[0].fetch_add(1, Relaxed);
-        if s.would_skip[i] {
-            REJECTED[1].fetch_add(1, Relaxed);
-            println!("declverdicts: DISAGREE {}: the stored set would skip it, the fresh check rejects it", s.names[i]);
+    /// A fresh check rejected declaration `i`. If the set holds its key, the key missed something the check read: a
+    /// disagreement, named here (in Rust's escaped form) and counted in report.json.
+    pub fn rejected(&self, i: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.rejected[0].fetch_add(1, Relaxed);
+        if self.watch[i] {
+            self.rejected[1].fetch_add(1, Relaxed);
+            println!("declverdicts: DISAGREE {:?}: the set holds its key, the fresh check rejects it", self.names[i]);
         }
     }
 }
@@ -1667,99 +1401,171 @@ pub fn sampled(seed: &Dig, key_a: &Dig, percent: u64) -> bool {
     (v as u128) * 100 < (percent as u128) << 64
 }
 
-/// Runs the checks of `e` under `mode` ("shadow" or "skip") and returns the report line. `ident` is the identity that
-/// `main` computed before the export was read (`identity`).
-/// Whether the run writes the measurement files `<out>.would-skip` and `<out>.unfolds` beside the set: only when
-/// DECLVERDICTS_SIDE_FILES is set and not empty, never in a grade, which keeps a set only when its folder holds
-/// the set alone.
+/// Whether the run writes the measurement file `<out>.would-skip` beside the set: only in the controls build with
+/// DECLVERDICTS_SIDE_FILES set, never in a grade, which keeps a set only when its folder holds the set and
+/// report.json alone.
 fn side_files() -> bool {
-    std::env::var_os("DECLVERDICTS_SIDE_FILES").is_some_and(|v| !v.is_empty())
+    controls_var("DECLVERDICTS_SIDE_FILES").is_some()
 }
 
-pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Option<&str>, ident: &str) -> String {
-    assert!(mode == "shadow" || mode == "skip", "decl_verdicts must be \"shadow\" or \"skip\"");
-    start_recording();
-    let ident = ident.to_string();
-    let mut keys = keys_of(e);
-    if let Some(g) = keys.graph.take() {
-        start_trace(g, keys.names.clone());
+/// The text of a panic's payload.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without text".into())
+}
+
+/// Controls build only: DECLVERDICTS_FAULT=keys, set or plan makes that part of the reuse panic, so that a test can
+/// show that the verdict does not change.
+fn fault(part: &str) {
+    if controls_var("DECLVERDICTS_FAULT").as_deref() == Some(part) {
+        panic!("declverdicts: a fault planted in {} (DECLVERDICTS_FAULT)", part);
     }
+}
+
+/// Writes `report` to `report.json` in the folder of `out_path` (`accepted_out`), as `report.json.tmp` and then
+/// renamed. A failure is said on stderr and changes nothing else.
+fn write_report(out_path: Option<&str>, report: &serde_json::Value) {
+    let Some(p) = out_path else { return };
+    let dir = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let (tmp, path) = (dir.join("report.json.tmp"), dir.join("report.json"));
+    if let Err(e) = std::fs::write(&tmp, format!("{}\n", report)).and_then(|_| std::fs::rename(&tmp, &path)) {
+        eprintln!("declverdicts: report not written ({}: {})", path.display(), e);
+    }
+}
+
+/// Runs the checks of `e` under `mode` ("shadow" or "skip") and returns the line for people. `ident` is the identity
+/// that `main` computed before the export was read (`identity`). The counts go to `report.json` beside `out_path`
+/// (`write_report`): kind, version, mode, identity, set (ok, refused or not used), set_why, set_keys, checked_now,
+/// accepted_earlier, sampled, rejected, disagreements, would_skip (shadow mode), not_recorded, written, written_keys,
+/// keys (ok or none), keys_why, no_key, plan (ok or failed), plan_why, verdict (accepted or rejected); no names.
+///
+/// The verdict is that of the checks: the keys, the set and the plan run under `catch_unwind`, and a panic there
+/// leaves this run without keys or with the empty plan (every declaration checked, none watched, no set written).
+/// A rejection ends the run as without `decl_verdicts` (the panic goes on), after the report.
+pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Option<&str>, ident: &str) -> String {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(mode == "shadow" || mode == "skip", "decl_verdicts must be \"shadow\" or \"skip\"");
+    let ident = ident.to_string();
+    let n = e.declars.len();
+    let skippable_at: Vec<bool> = e.declars.values().map(|d| skippable(d)).collect();
+    let (keys, keys_why) = match catch_unwind(AssertUnwindSafe(|| {
+        fault("keys");
+        let mut k = keys_of(e);
+        if let Some(g) = k.graph.take() {
+            start_trace(g, k.names.clone());
+        }
+        k
+    })) {
+        Ok(k) if k.key_a.len() == n => (Some(k), String::new()),
+        Ok(k) => (None, format!("{} keys for {} declarations", k.key_a.len(), n)),
+        Err(p) => (None, panic_text(&*p)),
+    };
     memstat("keys.dropped");
-    let key_as = KeyASet::of(&keys);
-    let n = keys.key_b.len();
-    if let Ok(dump) = std::env::var("DECLVERDICTS_DUMP_KEYS") {
-        // controls only: every declaration's keys, to plant a record
-        let text: String = (0..keys.key_b.len())
-            .map(|i| format!("{}\t{}\t{}\n", keys.names[i], hex(&keys.key_a[i]), hex(&keys.key_b[i]))).collect();
+    if let (Some(k), Some(dump)) = (&keys, controls_var("DECLVERDICTS_DUMP_KEYS")) {
+        // controls only: every declaration's key, to plant a record
+        let text: String = (0..n).map(|i| format!("{}\t{}\n", k.names[i], hex(&k.key_a[i]))).collect();
         let _ = std::fs::write(dump, text);
     }
     let sample = sample_of(&e.config);
-    let (set, set_state) = match set_path {
-        None => (None, "not used (none given)".to_string()),
-        Some(p) => match sample.clone().map(|_| ()).and_then(|_| handed_over(&e.config, &ident, p))
-            .and_then(|_| AcceptedSet::read(p, &ident)) {
-            Ok(s) => {
-                let k = s.a.len() + s.b.len();
-                (Some(s), format!("ok ({} keys)", k))
-            }
-            Err(why) => (None, format!("refused ({}): every declaration checked", why)),
+    let read = |p: &str| -> Result<AcceptedSet, String> {
+        fault("set");
+        sample.clone()?;
+        handed_over(&e.config, &ident, p)?;
+        AcceptedSet::read(p, &ident)
+    };
+    let (set, set_state, set_why) = match set_path {
+        None => (None, "not used", "none given".to_string()),
+        Some(p) => match catch_unwind(AssertUnwindSafe(|| read(p))) {
+            Ok(Ok(s)) => (Some(s), "ok", String::new()),
+            Ok(Err(why)) => (None, "refused", why),
+            Err(pl) => (None, "refused", panic_text(&*pl)),
         },
     };
-    let mut would_skip = vec![false; n];
-    let mut carried: Vec<Option<Record>> = vec![None; n];
-    let skippable_at: Vec<bool> = e.declars.values().map(|d| skippable(d)).collect();
-    let mut n_sampled = 0usize;
-    if let Some(s) = &set {
-        let smp = if mode == "skip" { sample.clone().ok().flatten() } else { None };
-        for i in 0..n {
-            if skippable_at[i] {
-                carried[i] = key_as.applies(s, &keys, i);
-                would_skip[i] = carried[i].is_some();
-                // the sample: checked anyway, and recorded afresh (skip mode; shadow mode checks everything)
-                if let (true, Some((seed, pct))) = (would_skip[i], &smp) {
-                    if *pct > 0 && sampled(seed, &keys.key_a[i], *pct) {
-                        would_skip[i] = false;
+    let set_keys = set.as_ref().map(|s| s.a.len()).unwrap_or(0);
+    // The plan: `skip`, the declarations this run leaves unchecked (skip mode), and `watch`, those whose key the set
+    // holds that it checks anyway: every one in shadow mode, the sample in skip mode.
+    let planned = catch_unwind(AssertUnwindSafe(|| {
+        fault("plan");
+        let (mut skip, mut watch, mut n_sampled) = (vec![false; n], vec![false; n], 0usize);
+        if let (Some(s), Some(k)) = (&set, &keys) {
+            let smp = if mode == "skip" { sample.clone().ok().flatten() } else { None };
+            for i in 0..n {
+                if skippable_at[i] && !k.from_nonce[i] && s.a.contains(&k.key_a[i]) {
+                    if mode == "shadow" {
+                        watch[i] = true;
+                    } else if smp.as_ref().is_some_and(|(seed, pct)| *pct > 0 && sampled(seed, &k.key_a[i], *pct)) {
+                        watch[i] = true;
                         n_sampled += 1;
+                    } else {
+                        skip[i] = true;
                     }
                 }
             }
         }
-    }
-    let m = would_skip.iter().filter(|x| **x).count();
-    if let (Some(p), true) = (out_path, side_files()) {
-        let list: String = (0..n).filter(|i| would_skip[*i]).map(|i| format!("{}\n", keys.names[i])).collect();
+        (skip, watch, n_sampled)
+    }));
+    let (skip, watch, n_sampled, plan_why) = match planned {
+        Ok((s, w, k)) => (s, w, k, None),
+        Err(p) => (vec![false; n], vec![false; n], 0, Some(panic_text(&*p))),
+    };
+    let m = skip.iter().filter(|x| **x).count();
+    let hits = watch.iter().filter(|x| **x).count();
+    let would_skip = if mode == "shadow" { hits } else { 0 };
+    if let (Some(p), true, Some(k)) = (out_path, side_files(), &keys) {
+        let would = if mode == "shadow" { &watch } else { &skip };
+        let list: String = (0..n).filter(|i| would[*i]).map(|i| format!("{}\n", k.names[i])).collect();
         let _ = std::fs::write(format!("{}.would-skip", p), list);
     }
-    let t = std::time::Instant::now();
-    if mode == "shadow" {
-        let _ = SHADOW.set(Shadow { would_skip: would_skip.clone(), names: keys.names.clone(),
-                                    seconds_would_skip: Mutex::new(0.0),
-                                    seconds_all: Mutex::new(0.0) });
-        // a rejection ends the run with a nonzero exit, as without a set; first the count of the rejected
-        // declarations that the set would have skipped (the disagreement count must be able to fail)
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.check_all_declars_with(None))) {
-            use std::sync::atomic::Ordering::Relaxed;
-            if let Some(r) = trace_report() {
-                println!("{}", r);
-            }
-            println!("declverdicts: mode shadow{}, identity {}, set {}, REJECTED: the fresh checks rejected {} \
-                      declaration(s); disagreements {} (rejected although the set would skip them), would skip {}",
-                     weakened().map(|w| format!(" (KEY WEAKENED ON PURPOSE: {})", w)).unwrap_or_default(),
-                     ident, set_state, REJECTED[0].load(Relaxed), REJECTED[1].load(Relaxed),
-                     would_skip.iter().filter(|x| **x).count());
-            std::panic::resume_unwind(payload)
+    let shadow = std::sync::Arc::new(Shadow {
+        watch,
+        names: keys.as_ref().map(|k| k.names.clone()).unwrap_or_default(),
+        seconds_watched: Mutex::new(0.0),
+        seconds_all: Mutex::new(0.0),
+        rejected: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+    });
+    set_shadow(e, Some(shadow.clone()));
+    let report = |counts: serde_json::Value| -> serde_json::Value {
+        let mut r = serde_json::json!({
+            "kind": "declverdicts", "version": "1", "mode": mode, "identity": ident, "set": set_state,
+            "set_why": set_why, "set_keys": set_keys, "sampled": n_sampled,
+            "rejected": shadow.rejected[0].load(Relaxed), "disagreements": shadow.rejected[1].load(Relaxed),
+            "would_skip": would_skip, "keys": if keys.is_some() { "ok" } else { "none" }, "keys_why": keys_why,
+            "no_key": keys.as_ref().map(|k| k.no_key).unwrap_or(0),
+            "plan": if plan_why.is_some() { "failed" } else { "ok" }, "plan_why": plan_why.clone().unwrap_or_default(),
+        });
+        if let (Some(o), Some(c)) = (r.as_object_mut(), counts.as_object()) {
+            o.extend(c.clone());
         }
-    } else {
-        e.check_all_declars_with(Some(&would_skip));
+        r
+    };
+    let set_text = match set_state {
+        "ok" => format!("ok ({} keys)", set_keys),
+        "refused" => format!("refused ({}): every declaration checked", set_why),
+        _ => "not used (none given)".to_string(),
+    };
+    let weak = weakened().map(|w| format!(" (KEY WEAKENED ON PURPOSE: {})", w)).unwrap_or_default();
+    let t = std::time::Instant::now();
+    let checked = catch_unwind(AssertUnwindSafe(|| e.check_all_declars_with(if mode == "skip" { Some(&skip) } else { None })));
+    set_shadow(e, None);
+    if let Err(payload) = checked {
+        if let Some(r) = trace_report() {
+            println!("{}", r);
+        }
+        let (rej, dis) = (shadow.rejected[0].load(Relaxed), shadow.rejected[1].load(Relaxed));
+        println!("declverdicts: mode {}{}, identity {}, set {}, REJECTED: the fresh checks rejected {} declaration(s); \
+                  disagreements {} (rejected although the set holds their key), would skip {}, sampled {}",
+                 mode, weak, ident, set_text, rej, dis, would_skip, n_sampled);
+        write_report(out_path, &report(serde_json::json!({
+            "checked_now": if mode == "skip" { n - m } else { n }, "accepted_earlier": if mode == "skip" { m } else { 0 },
+            "not_recorded": 0, "written": false, "written_keys": 0, "verdict": "rejected" })));
+        resume_unwind(payload)
     }
     let check_s = t.elapsed().as_secs_f64();
     memstat("checks.end");
     if let Some(r) = trace_report() {
         println!("{}", r);
     }
-    let rec = recording().unwrap();
-    let fresh = rec.by_declar(n);
-    let mut out_records: Vec<Option<Record>> = Vec::with_capacity(n);
     // The declarations whose verdict did not come from the first plain pass within half of each of its limits
     // (`check_declar`): none of them is recorded, so the next run checks them again. A mark without a position
     // stands for every declaration.
@@ -1770,90 +1576,46 @@ pub fn run(e: &ExportFile<'_>, mode: &str, set_path: Option<&str>, out_path: Opt
             _ => unrecordable_at.iter_mut().for_each(|u| *u = true),
         }
     }
-    let mut not_recorded = 0usize;
-    // DECLVERDICTS_WEAKEN=carry writes the fresh (empty) unfold list for a skipped declaration instead of its stored
-    // record (a control only)
-    let drop_carry = weakened().as_deref() == Some("carry");
-    let mut disagree = 0usize;
-    let mut theorem_checks = 0usize;
-    for i in 0..n {
-        let now: Vec<Dig> = {
-            let mut v: Vec<Dig> = fresh[i].iter().map(|t| keys.key_a[*t]).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
-        let stored: Option<Vec<Dig>> = match &carried[i] {
-            Some(Record::B(u)) => {
-                let mut v = u.clone();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            }
-            _ => None,
-        };
-        if !fresh[i].is_empty() {
-            theorem_checks += 1;
-        }
-        // a record without unfold data (`a`) stands on key A alone: there is no list to compare
-        if mode == "shadow" && would_skip[i] && carried[i] != Some(Record::A) && stored.as_ref() != Some(&now) {
-            disagree += 1;
-            println!("declverdicts: DISAGREE {}: the stored set would skip it, the fresh check unfolded other theorems",
-                     keys.names[i]);
-        }
-        // A skipped declaration had no check, so the hook saw nothing; its record goes into the new
-        // set unchanged. Only skippable declarations get records: nothing else may be skipped.
-        out_records.push(if !skippable_at[i] {
-            None
-        } else if unrecordable_at[i] {
-            not_recorded += 1;
-            None
-        } else if mode == "skip" && would_skip[i] && !drop_carry {
-            carried[i].clone()
-        } else {
-            // only key A is recorded (`AcceptedSet`); `now` serves the shadow comparison above
-            Some(Record::A)
-        });
-    }
-    // The fresh unfold pairs by name, `checked<TAB>theorem` (for controls that pick a theorem that a check
-    // unfolds). Printed names: for reading only, never for a decision.
-    if let (Some(p), true) = (out_path, side_files()) {
-        let mut text = String::new();
-        for i in 0..n {
-            for t in fresh[i].iter() {
-                text.push_str(&format!("{}\t{}\n", keys.names[i], keys.names[*t]));
+    // Only skippable declarations with a key of their own are recorded: nothing else may be skipped. A declaration
+    // that skip mode left unchecked keeps its record (the set held its key A); it had no check, so no mark.
+    let (written, wrote, written_keys, not_recorded) = match &keys {
+        None => (format!("not written (no keys: {})", keys_why), false, 0, 0),
+        Some(k) => {
+            let recorded: Vec<bool> = (0..n).map(|i| skippable_at[i] && !unrecordable_at[i] && !k.from_nonce[i]).collect();
+            let not_recorded = (0..n).filter(|&i| skippable_at[i] && (unrecordable_at[i] || k.from_nonce[i])).count();
+            match out_path {
+                None => ("not written".to_string(), false, 0, not_recorded),
+                // a failed write costs the next run its reuse, never this run its verdict
+                Some(p) => match AcceptedSet::write(p, &ident, k, &recorded) {
+                    Ok(count) => (format!("written to {} ({} keys)", p, count), true, count, not_recorded),
+                    Err(why) => (format!("NOT written ({})", why), false, 0, not_recorded),
+                },
             }
         }
-        let _ = std::fs::write(format!("{}.unfolds", p), text);
-    }
-    let written = match out_path {
-        None => "not written".to_string(),
-        // a failed write costs the next run its reuse, never this run its verdict
-        Some(p) => match AcceptedSet::write(p, &ident, &keys, &out_records) {
-            Ok(count) => format!("written to {} ({} keys)", p, count),
-            Err(why) => format!("NOT written ({})", why),
-        },
     };
-    let (sk, sa) = match SHADOW.get() {
-        Some(s) => (*s.seconds_would_skip.lock().unwrap(), *s.seconds_all.lock().unwrap()),
-        None => (0.0, 0.0),
+    write_report(out_path, &report(serde_json::json!({
+        "checked_now": if mode == "skip" { n - m } else { n }, "accepted_earlier": if mode == "skip" { m } else { 0 },
+        "not_recorded": not_recorded, "written": wrote, "written_keys": written_keys, "verdict": "accepted" })));
+    let (sk, sa) = (*shadow.seconds_watched.lock().unwrap_or_else(|e| e.into_inner()),
+                    *shadow.seconds_all.lock().unwrap_or_else(|e| e.into_inner()));
+    let key_text = match &keys {
+        Some(k) => format!("blocks {}, forward references {}, no key {}, env {}, keys {:.1} s", k.blocks, k.poisoned,
+                           k.no_key, &hex(&k.env_fp)[..16], k.seconds),
+        None => format!("no keys ({}): every declaration checked", keys_why),
     };
+    let plan_text = plan_why.map(|w| format!(", plan failed ({}): every declaration checked", w)).unwrap_or_default();
+    let dis = shadow.rejected[1].load(Relaxed);
     if mode == "shadow" {
         format!(
             "declverdicts: mode shadow{}, identity {}, set {}, checked now {}, accepted earlier 0, sampled 0, declarations {}, \
-             skippable {}, would skip {} (check time {:.1} of {:.1} s), disagreements {}, theorem unfolds {} in {} checks, \
-             blocks {}, forward references {}, env {}, keys {:.1} s, checks {:.1} s, not recorded {}, accepted set {}",
-            weakened().map(|w| format!(" (KEY WEAKENED ON PURPOSE: {})", w)).unwrap_or_default(),
-            ident, set_state, n, n, skippable_at.iter().filter(|x| **x).count(), m, sk, sa, disagree, rec.len(),
-            theorem_checks, keys.blocks, keys.poisoned, &hex(&keys.env_fp)[..16], keys.seconds, check_s, not_recorded,
-            written)
+             skippable {}, would skip {} (check time {:.1} of {:.1} s), disagreements {}, {}{}, checks {:.1} s, \
+             not recorded {}, accepted set {}",
+            weak, ident, set_text, n, n, skippable_at.iter().filter(|x| **x).count(), hits, sk, sa, dis, key_text,
+            plan_text, check_s, not_recorded, written)
     } else {
         format!(
-            "declverdicts: mode skip{}, identity {}, set {}, checked now {}, accepted earlier {}, sampled {}, theorem unfolds \
-             {} in {} checks, blocks {}, forward references {}, env {}, keys {:.1} s, checks {:.1} s, not recorded {}, \
-             accepted set {}",
-            weakened().map(|w| format!(" (KEY WEAKENED ON PURPOSE: {})", w)).unwrap_or_default(),
-            ident, set_state, n - m, m, n_sampled, rec.len(), theorem_checks, keys.blocks, keys.poisoned,
-            &hex(&keys.env_fp)[..16], keys.seconds, check_s, not_recorded, written)
+            "declverdicts: mode skip{}, identity {}, set {}, checked now {}, accepted earlier {}, sampled {}, \
+             disagreements {}, {}{}, checks {:.1} s, not recorded {}, accepted set {}",
+            weak, ident, set_text, n - m, m, n_sampled, dis, key_text, plan_text, check_s, not_recorded, written)
     }
 }

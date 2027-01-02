@@ -452,6 +452,7 @@ pub fn parse_export_file<'p, R: BufRead>(
         mutual_block_sizes: parser.mutual_block_sizes,
         ind_name_to_recursor_names,
         unrecordable: Default::default(),
+        watch: Default::default(),
     };
     Ok((export_file, parser.skipped))
 }
